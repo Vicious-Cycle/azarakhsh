@@ -13,12 +13,24 @@ android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
+  val rawTag = (System.getenv("GITHUB_REF_NAME") ?: "").trim().removePrefix("v").removePrefix("V")
+  val semverMatch = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)(?:[-+].*)?$").matchEntire(rawTag)
+  val resolvedVersionName = if (semverMatch != null) rawTag else "1.0.0"
+  val resolvedVersionCode = if (semverMatch != null) {
+    val major = semverMatch.groupValues[1].toInt()
+    val minor = semverMatch.groupValues[2].toInt()
+    val patch = semverMatch.groupValues[3].toInt()
+    major * 10000 + minor * 100 + patch
+  } else {
+    100
+  }
+
   defaultConfig {
     applicationId = "com.azarakhsh.vpn"
     minSdk = 24
     targetSdk = 36
-    versionCode = 100
-    versionName = "1.0.0"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
