@@ -1,0 +1,524 @@
+package com.example
+
+import android.Manifest
+import com.example.core.AppController
+import androidx.compose.runtime.DisposableEffect
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import kotlinx.coroutines.launch
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.model.TunnelConnectionState
+import com.example.ui.components.AppIcons
+import com.example.ui.components.AzBarItem
+import com.example.ui.components.AzarakhshLogo
+import com.example.ui.components.AzarakhshBottomBar
+import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.InAppBrowserScreen
+import com.example.ui.screens.ReportsScreen
+import com.example.ui.screens.ScriptsGuideScreen
+import com.example.ui.screens.ServersScreen
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import com.example.ui.theme.IosMotion
+import com.example.ui.theme.ScriptTunnelTheme
+import com.example.ui.viewmodel.MainViewModel
+
+private enum class AppTab(
+    val route: String,
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+) {
+    CONNECT("dashboard", "اتصال", AppIcons.ShieldFilled, AppIcons.ShieldOutlined),
+    SERVERS("servers", "سرورها", AppIcons.Hub, AppIcons.Hub),
+    BROWSER("browser", "مرورگر", AppIcons.Globe, AppIcons.Globe),
+    GUIDE("settings", "تنظیمات", AppIcons.Tune, AppIcons.Tune)
+}
+
+class MainActivity : ComponentActivity() {
+    private val incomingConfig = mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        runCatching { enableEdgeToEdge() }
+        if (savedInstanceState == null) runCatching { handleIncoming(intent) }
+        setContent {
+            ScriptTunnelApp(
+                incomingConfig = incomingConfig.value,
+                onIncomingConsumed = { incomingConfig.value = null }
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // after the user grants file access (or on a fresh install) pull Lona's memory back from /LonaAi
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { runCatching { com.example.core.AppContainer.get(this@MainActivity).lonaAiEngine.restoreFromPhoneIfFresh() } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncoming(intent)
+    }
+
+    /** azarakhsh:// links (VIEW) or shared text (SEND) -> auto import */
+    private fun handleIncoming(intent: Intent?) {
+        if (intent == null) return
+        val raw = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            else -> null
+        }?.trim()
+        if (!raw.isNullOrEmpty()) incomingConfig.value = raw
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ScriptTunnelApp(
+    vm: MainViewModel = viewModel(),
+    incomingConfig: String? = null,
+    onIncomingConsumed: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val telemetry by vm.telemetry.collectAsStateWithLifecycle()
+    val savedCfTokens by vm.savedCfTokens.collectAsStateWithLifecycle()
+    val servers by vm.servers.collectAsStateWithLifecycle()
+    val cleanIps by vm.cleanIps.collectAsStateWithLifecycle()
+    val reports by vm.reports.collectAsStateWithLifecycle()
+    val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
+    val isTestingPool by vm.isTestingPool.collectAsStateWithLifecycle()
+    val secretKey by vm.generatedSecret.collectAsStateWithLifecycle()
+    val banner by vm.banner.collectAsStateWithLifecycle()
+    val logs by vm.logs.collectAsStateWithLifecycle()
+    val isLogsPaused by vm.isLogsPaused.collectAsStateWithLifecycle()
+    val isMitmCaInstalled by vm.isMitmCaInstalled.collectAsStateWithLifecycle()
+    val isProbing by vm.isProbing.collectAsStateWithLifecycle()
+    val cfDeployState by vm.cfDeployState.collectAsStateWithLifecycle()
+
+    var currentTab by rememberSaveable { mutableStateOf(AppTab.CONNECT) }
+    var showReportsInGuide by rememberSaveable { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(incomingConfig) {
+        val raw = incomingConfig
+        if (!raw.isNullOrBlank()) {
+            vm.importShareConfig(raw)
+            currentTab = AppTab.SERVERS
+            onIncomingConsumed()
+        }
+    }
+
+    val caInstallLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        vm.refreshMitmCaStatus()
+    }
+
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                com.example.core.mitm.MitmCa.cancelCaGuideNotification(context)
+                vm.refreshMitmCaStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // VPN system consent launcher
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            vm.startVpnTunnel()
+        } else {
+            vm.showMessage("مجوز VPN توسط سیستم تایید نشد.", isError = true)
+        }
+    }
+
+    // Notification runtime permission launcher (Android 13+)
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        val prepareIntent = if (settings.vpnModeEnabled) VpnService.prepare(context) else null
+        if (prepareIntent != null) {
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
+            vm.startVpnTunnel()
+        }
+    }
+
+    fun requestStartTunnel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+
+        val prepareIntent = if (settings.vpnModeEnabled) VpnService.prepare(context) else null
+        if (prepareIntent != null) {
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
+            vm.startVpnTunnel()
+        }
+    }
+
+    fun requestStartOrStopTunnel() {
+        val state = telemetry.connectionState
+        if (state == TunnelConnectionState.CONNECTED ||
+            state == TunnelConnectionState.CONNECTING ||
+            state == TunnelConnectionState.RECONNECTING
+        ) {
+            vm.stopVpnTunnel()
+            return
+        }
+        requestStartTunnel()
+    }
+
+
+    // Lona (chat) presses the same buttons the user presses
+    DisposableEffect(Unit) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        AppController.connectHandler = { main.post { requestStartTunnel() } }
+        AppController.disconnectHandler = { main.post { vm.stopVpnTunnel() } }
+        AppController.navigateHandler = { id ->
+            val target = when (id) {
+                "connect" -> AppTab.CONNECT
+                "servers" -> AppTab.SERVERS
+                "browser" -> AppTab.BROWSER
+                "reports" -> { showReportsInGuide = true; AppTab.GUIDE }
+                "guide" -> AppTab.GUIDE
+                else -> null
+            }
+            if (target != null) main.post { currentTab = target }
+            target != null
+        }
+        AppController.themeToggleHandler = { main.post { vm.toggleDarkTheme() } }
+        AppController.logsPauseHandler = { main.post { vm.toggleLogsPause() } }
+        AppController.logsClearHandler = { main.post { vm.clearLogs() } }
+        onDispose {
+            AppController.connectHandler = null
+            AppController.disconnectHandler = null
+            AppController.navigateHandler = null
+            AppController.themeToggleHandler = null
+            AppController.logsPauseHandler = null
+            AppController.logsClearHandler = null
+        }
+    }
+
+    LaunchedEffect(banner) {
+        val msg = banner
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg.text)
+            vm.clearBanner()
+        }
+    }
+
+    BackHandler(enabled = showReportsInGuide || currentTab != AppTab.CONNECT) {
+        if (showReportsInGuide) showReportsInGuide = false else currentTab = AppTab.CONNECT
+    }
+
+    ScriptTunnelTheme(darkTheme = settings.darkTheme) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useNavRail = maxWidth >= 600.dp
+
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                contentWindowInsets = WindowInsets.safeDrawing,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                topBar = {
+                    if (currentTab != AppTab.BROWSER) {
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr
+                        ) {
+                            CenterAlignedTopAppBar(
+                                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                                    containerColor = MaterialTheme.colorScheme.background
+                                ),
+                                title = { AzarakhshLogo() }
+                            )
+                        }
+                    }
+                },
+                bottomBar = {
+                    if (!useNavRail) {
+                        AzarakhshBottomBar(
+                            items = AppTab.entries.map {
+                                AzBarItem(
+                                    label = it.label,
+                                    selectedIcon = it.selectedIcon,
+                                    unselectedIcon = it.unselectedIcon,
+                                    testTag = "nav_tab_${it.route}"
+                                )
+                            },
+                            selectedIndex = currentTab.ordinal,
+                            onSelect = { currentTab = AppTab.entries[it] }
+                        )
+                    }
+                }
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    if (useNavRail) {
+                        NavigationRail(
+                            modifier = Modifier.fillMaxHeight(),
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ) {
+                            AppTab.entries.forEach { tab ->
+                                val selected = currentTab == tab
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { currentTab = tab },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = { Text(tab.label) },
+                                    modifier = Modifier.testTag("nav_rail_${tab.route}")
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        val contentModifier = Modifier.widthIn(max = 760.dp)
+                        AnimatedContent(
+                            targetState = currentTab,
+                            transitionSpec = {
+                                val forward = targetState.ordinal >= initialState.ordinal
+                                (slideInHorizontally(
+                                    animationSpec = IosMotion.silkySpring()
+                                ) { w -> if (forward) w / 6 else -w / 6 } +
+                                    fadeIn(tween(220, easing = IosMotion.EaseOut)))
+                                    .togetherWith(
+                                        slideOutHorizontally(
+                                            animationSpec = IosMotion.silkySpring()
+                                        ) { w -> if (forward) -w / 8 else w / 8 } +
+                                            fadeOut(tween(150, easing = IosMotion.EaseOut))
+                                    )
+                            },
+                            label = "iosTabTransition"
+                        ) { tab ->
+                        when (tab) {
+                            AppTab.CONNECT -> DashboardScreen(
+                                telemetry = telemetry,
+                                settings = settings,
+                                onPowerClick = { requestStartOrStopTunnel() },
+                                onToggleTlsFrag = vm::toggleTlsFragmentation,
+                                onToggleTgHybrid = vm::toggleTgHybrid,
+                                onToggleTgHybridAllTraffic = vm::toggleTgHybridAllTraffic,
+                                onToggleCleanIp = vm::toggleCleanIpBinding,
+                                onToggleVpnMode = vm::toggleVpnMode,
+                                onNavigateToServers = { currentTab = AppTab.SERVERS },
+                                onNavigateToSettings = { currentTab = AppTab.GUIDE },
+                                onShowMessage = { vm.showMessage(it) },
+                                modifier = contentModifier
+                            )
+
+                            AppTab.SERVERS -> ServersScreen(
+                                servers = servers,
+                                subscriptions = vm.subscriptions.collectAsStateWithLifecycle().value,
+                                updatingSubscriptionId = vm.updatingSubscriptionId.collectAsStateWithLifecycle().value,
+                                onAddSubscription = vm::addSubscription,
+                                onUpdateSubscription = vm::updateSubscription,
+                                onEditSubscription = vm::editSubscription,
+                                onDeleteSubscription = vm::deleteSubscription,
+                                onTestSubscription = vm::testSubscriptionServers,
+                                cleanIps = cleanIps,
+                                settings = settings,
+                                defaultSecret = secretKey,
+                                scanProgress = scanProgress,
+                                isTestingPool = isTestingPool,
+                                onLoadBalanceChange = vm::updateLoadBalanceMode,
+                                onAddOrUpdateServer = vm::addOrUpdateServer,
+                                onImportConfig = vm::importShareConfig,
+                                onGenerate20Vless = { vm.generate26CustomCfConfigs() },
+                                onTestVlessRealDelay = vm::testAllVlessRealDelay,
+                                onDeleteInvalidVless = vm::deleteInvalidVlessServers,
+                                onTestAndCleanVless = vm::testAndCleanVlessServers,
+                                onToggleParallel = vm::toggleServerParallel,
+                                onPingServer = vm::pingSingleServer,
+                                onTestAllServers = vm::testAllServers,
+                                onTestGroup = vm::testServersOfType,
+                                onDeleteServer = vm::deleteServer,
+                                dnsResults = vm.dnsTestResults.collectAsStateWithLifecycle().value,
+                                isTestingDns = vm.isTestingDns.collectAsStateWithLifecycle().value,
+                                onTestDnsResolvers = vm::testDnsResolvers,
+                                onExportBundle = vm::exportAllBundle,
+                                onTestTelegramHttp = vm::testTelegramHttp,
+                                onStartCleanIpScan = vm::startCleanIpScan,
+                                onStopCleanIpScan = vm::stopCleanIpScan,
+                                onApplyCleanIp = vm::applyCleanIp,
+                                onSetProxyIp = vm::setProxyIp,
+                                onShowMessage = { vm.showMessage(it) },
+                                modifier = contentModifier
+                            )
+
+
+                            AppTab.BROWSER -> InAppBrowserScreen(
+                                isConnected = telemetry.connectionState == TunnelConnectionState.CONNECTED,
+                                isGasActive = settings.protocol == com.example.data.model.TunnelProtocol.GAS_PARALLEL ||
+                                    ((settings.protocol == com.example.data.model.TunnelProtocol.HYBRID_SMART ||
+                                        settings.protocol == com.example.data.model.TunnelProtocol.SOCKS5_LOCAL) &&
+                                        servers.any { it.endpointType == com.example.data.model.EndpointType.GAS_SCRIPT && it.isParallelActive }),
+                                localSocksPort = settings.localSocksPort,
+                                onNavigateToConnect = { currentTab = AppTab.CONNECT },
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            AppTab.GUIDE -> if (showReportsInGuide) {
+                                Column(modifier = contentModifier.fillMaxSize()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "لاگ‌گیری و تشخیص خطا",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                                        )
+                                        androidx.compose.material3.OutlinedButton(
+                                            onClick = { showReportsInGuide = false },
+                                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("بازگشت به تنظیمات", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                    ReportsScreen(
+                                        reports = reports,
+                                        logs = logs,
+                                        isLogsPaused = isLogsPaused,
+                                        onTogglePause = vm::toggleLogsPause,
+                                        onClearLogs = vm::clearLogs,
+                                        onClearReports = vm::clearReports,
+                                        onShowMessage = { vm.showMessage(it) },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            } else ScriptsGuideScreen(
+                                secretKey = secretKey,
+                                onRegenerateSecret = vm::regenerateSecretKey,
+                                cfDeployState = cfDeployState,
+                                savedCfTokens = savedCfTokens,
+                                onSaveCfToken = vm::saveCfApiToken,
+                                onDeleteCfToken = vm::deleteCfApiToken,
+                                onDeployCloudflareWorker = vm::deployCloudflareWorker,
+                                darkTheme = settings.darkTheme,
+                                onToggleDarkTheme = vm::toggleDarkTheme,
+                                cleanIps = cleanIps,
+                                settings = settings,
+                                scanProgress = scanProgress,
+                                dnsResults = vm.dnsTestResults.collectAsStateWithLifecycle().value,
+                                isTestingDns = vm.isTestingDns.collectAsStateWithLifecycle().value,
+                                onTestDnsResolvers = vm::testDnsResolvers,
+                                onStartCleanIpScan = vm::startCleanIpScan,
+                                onStopCleanIpScan = vm::stopCleanIpScan,
+                                onApplyCleanIp = vm::applyCleanIp,
+                                onSetProxyIp = vm::setProxyIp,
+                                onToggleKeepAlive = vm::toggleAdaptiveKeepAlive,
+                                onToggleWgPortRoam = vm::toggleWgPortRoam,
+                                onToggleTlsFrag = vm::toggleTlsFragmentation,
+                                onUpdateFragmentConfig = vm::updateFragmentConfig,
+                                onToggleXrayMux = vm::toggleXrayMux,
+                                onUpdateMuxConfig = vm::updateMuxConfig,
+                                onUpdateDnsttConfig = vm::updateDnsttConfig,
+                                onToggleXrayFakeDns = vm::toggleXrayFakeDns,
+                                onToggleXrayAutoSwitch = vm::toggleXrayAutoSwitch,
+                                onToggleSubAutoUpdate = vm::setSubscriptionAutoUpdate,
+                                onSetSubIntervalHours = vm::setSubscriptionIntervalHours,
+                                onToggleSubUpdateOnStart = vm::setSubscriptionUpdateOnStart,
+                                onTogglePerAppProxy = vm::togglePerAppProxy,
+                                onSetPerAppBypassMode = vm::setPerAppBypassMode,
+                                onTogglePerAppPackage = vm::togglePerAppPackage,
+                                onClearPerAppPackages = vm::clearPerAppPackages,
+                                onOpenReports = { showReportsInGuide = true },
+                                logsCount = logs.size,
+                                onShowMessage = { vm.showMessage(it) },
+                                modifier = contentModifier
+                            )
+                        }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

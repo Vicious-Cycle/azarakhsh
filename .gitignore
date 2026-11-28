@@ -1,0 +1,39 @@
+# Gradle & Kotlin
+*.iml
+.gradle/
+.kotlin/
+/build/
+app/build/
+/captures/
+
+# Android / Signing / Secrets
+local.properties
+/local.properties
+.env
+.env.*
+*.jks
+*.keystore
+!debug.keystore
+debug.keystore
+google-services.json
+app/google-services.json
+*.apk
+*.aab
+
+# Native & C++ / Go build artifacts
+.externalNativeBuild/
+.cxx/
+app/src/main/jniLibs/
+azarakhsh-core/azarakhsh
+azarakhsh-core/dnstunnel/dnstt_vendor/
+
+# IDE
+.idea/
+*.ipr
+*.iws
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+*~

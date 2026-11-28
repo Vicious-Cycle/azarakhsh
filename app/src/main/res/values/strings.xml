@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Azarakhsh</string>
+    <string name="vpn_channel_name">وضعیت اتصال تونل</string>
+    <string name="vpn_channel_desc">اعلان وضعیت لحظه‌ای VPN، سرعت و پایداری اتصال</string>
+    <string name="vpn_notification_title">Azarakhsh فعال است</string>
+    <string name="vpn_action_disconnect">قطع اتصال</string>
+    <string name="vpn_action_mark">ثبت قطعی</string>
+</resources>

@@ -1,0 +1,130 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-go-core:
+    name: Test Go Core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: azarakhsh-core/go.mod
+
+      - name: Run Go vet and unit tests
+        working-directory: azarakhsh-core
+        run: |
+          go mod tidy
+          go vet ./...
+          go test ./... -count=1 -timeout 120s
+
+  build-android:
+    name: Build Android APK
+    needs: test-go-core
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+          cache-read-only: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: azarakhsh-core/go.mod
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Vendor dnstt and build Azarakhsh Go core (arm64-v8a)
+        working-directory: azarakhsh-core
+        run: |
+          mkdir -p ../app/src/main/jniLibs/arm64-v8a
+          if [ -x ./scripts/vendor-dnstt.sh ]; then
+            chmod +x ./scripts/vendor-dnstt.sh
+            ./scripts/vendor-dnstt.sh || true
+          fi
+          VERSION="${GITHUB_REF_NAME:-1.0.0}"
+          BUILD_TAGS=""
+          if [ -d dnstt_vendor ] || [ -d dnstunnel/dnstt_vendor ]; then
+            BUILD_TAGS="-tags dnstt"
+          fi
+          go mod tidy
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $BUILD_TAGS \
+            -ldflags="-s -w -X azarakhsh-core/dnstunnel/version.BuildVersion=${VERSION}" \
+            -trimpath -o ../app/src/main/jniLibs/arm64-v8a/libazarakhsh.so .
+          chmod +x ../app/src/main/jniLibs/arm64-v8a/libazarakhsh.so
+
+      - name: Run Android unit tests
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.STORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$KS"
+            echo "Using repository signing keystore from secrets"
+          else
+            echo "::warning::KEYSTORE_BASE64 secret not set - signing with an ephemeral CI key"
+            KS_PASS="ci-temp-pass"
+            KEY_PASS="ci-temp-pass"
+            KS_ALIAS="upload"
+            keytool -genkeypair -keystore "$KS" -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Azarakhsh CI" 2>/dev/null
+          fi
+          {
+            echo "KEYSTORE_PATH=$KS"
+            echo "STORE_PASSWORD=$KS_PASS"
+            echo "KEY_PASSWORD=${KEY_PASS:-$KS_PASS}"
+            echo "KEY_ALIAS=${KS_ALIAS:-upload}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        run: gradle assembleRelease --parallel --build-cache --no-configuration-cache
+
+      - name: Verify APK signature
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          "$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)apksigner" verify --verbose "$APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: azarakhsh-arm64-v8a-apk
+          path: app/build/outputs/apk/release/*.apk
+
+      - name: Create GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/release/*.apk
+          generate_release_notes: true
