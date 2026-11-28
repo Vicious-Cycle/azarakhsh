@@ -26,7 +26,7 @@ It is designed for two situations at once: fast everyday tunneling, and heavily 
 
 | | |
 | :--- | :--- |
-| **Platform** | Android 7.0+ (API 24), `arm64-v8a` |
+| **Platform** | Android 7.0+ (API 24) · `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` |
 | **UI languages** | English, Persian (فارسی) |
 | **Core** | Go 1.25+, statically built, no CGO |
 | **License** | GPLv3 |
@@ -57,7 +57,7 @@ It is designed for two situations at once: fast everyday tunneling, and heavily 
 
 ### Install
 
-1. Download the latest `arm64-v8a` APK from the [Releases](../../releases) page.
+1. Download the APK that matches your device from the [Releases](../../releases) page. Most phones need `arm64-v8a`; older 32-bit phones need `armeabi-v7a`. If you are unsure, use the `universal` APK.
 2. Install it on your device (you may need to allow installs from your browser or file manager).
 3. Open the app, pick a mode below, and tap **Connect** on the dashboard.
 
@@ -179,7 +179,7 @@ flowchart TB
 **Prerequisites**
 
 - Android Studio, or the Android SDK with `compileSdk 36`, `minSdk 24` and JDK 17+
-- Go 1.25+ to compile `libazarakhsh.so` for `arm64-v8a`
+- Go 1.25+ to compile `libazarakhsh.so` for each target ABI
 
 **1. Test and build the Go core**
 
@@ -187,6 +187,8 @@ flowchart TB
 cd azarakhsh-core
 go test ./... -count=1
 
+# arm64-v8a shown here; also build armeabi-v7a (GOARCH=arm GOARM=7),
+# x86_64 (GOARCH=amd64) and x86 (GOARCH=386) the same way
 mkdir -p ../app/src/main/jniLibs/arm64-v8a
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -trimpath \
   -o ../app/src/main/jniLibs/arm64-v8a/libazarakhsh.so .
@@ -201,7 +203,7 @@ cd ..
 ./gradlew assembleDebug
 ```
 
-The [`build.yml`](.github/workflows/build.yml) workflow automates Go vet and tests, `libazarakhsh.so` compilation, Android unit tests, APK signing and verification on every push and pull request. Pushing a `v*` tag also publishes a GitHub Release with the signed APK.
+The [`build.yml`](.github/workflows/build.yml) workflow automates Go vet and tests, `libazarakhsh.so` compilation for every ABI, Android unit tests, APK signing and verification only when a `v*` tag is pushed (or when started manually from the Actions tab); the tag run also publishes a GitHub Release with one signed APK per ABI plus a universal APK.
 
 ## Contributing
 
