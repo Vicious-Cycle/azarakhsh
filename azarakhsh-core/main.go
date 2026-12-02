@@ -116,9 +116,10 @@ func main() {
 	xrayMuxUdp443 := flag.String("mux-udp443", "reject", "vless mode: Mux xudpProxyUDP443 (reject/allow/skip)")
 	xrayFakeDns := flag.Bool("fakedns", false, "vless mode: enable Xray FakeDNS")
 	fragPackets := flag.String("frag-packets", "auto", "vless mode: finalmask fragment packets (auto/tlshello/1-3)")
-	fragLength := flag.String("frag-length", "50-100", "vless mode: finalmask fragment length")
-	fragInterval := flag.String("frag-interval", "10-20", "vless mode: finalmask fragment delay interval")
-	fragMaxSplit := flag.String("frag-maxsplit", "10", "vless mode: finalmask fragment maxSplit")
+	fragLength := flag.String("frag-length", "10-20", "vless mode: finalmask fragment length")
+	fragInterval := flag.String("frag-interval", "5-15", "vless mode: finalmask fragment delay interval")
+	fragMaxSplit := flag.String("frag-maxsplit", "20", "vless mode: finalmask fragment maxSplit")
+	xrayLogLevel := flag.String("xray-log", "info", "vless mode: xray loglevel (debug/info/warning/error/none)")
 	pingURL := flag.String("ping-url", "https://www.gstatic.com/generate_204", "vless-ping mode: HTTP 204 test URL")
 	wgConf := flag.String("wg-conf", "", "wg mode: path to WireGuard .conf file")
 	wgRoam := flag.Duration("wg-roam", 0, "wg mode: UDP source port roaming interval (e.g. 9s)")
@@ -316,14 +317,17 @@ func main() {
 				XudpConcurrency: *xrayMuxXudp,
 				XudpProxyUDP443: *xrayMuxUdp443,
 			},
-			FakeDNS: *xrayFakeDns,
+			FakeDNS:  *xrayFakeDns,
+			LogLevel: *xrayLogLevel,
 		})
 		if err != nil {
 			log.Fatalf("vless xray start: %v", err)
 		}
 		defer inst.Close()
 		startControlAPI(*apiAddr, rt, nil)
-		log.Printf("vless xray(%s) ready: socks=%s server=%s:%d net=%s sec=%s", info.Version, effectiveSocks, info.Host, info.Port, info.Network, info.Security)
+		log.Printf("vless xray(%s) ready: socks=%s proto=%s server=%s:%d net=%s sec=%s frag=%v(%s/%s/%s) mux=%v log=%s",
+			info.Version, effectiveSocks, info.Protocol, info.Host, info.Port, info.Network, info.Security,
+			*frag, *fragPackets, *fragLength, *fragInterval, *xrayMux, *xrayLogLevel)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig

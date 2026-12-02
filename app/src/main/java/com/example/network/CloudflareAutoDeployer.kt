@@ -141,6 +141,190 @@ object CloudflareAutoDeployer {
         return out.toByteArray()
     }
 
+    suspend fun deployAntiDpiWorker(
+        engine: ParallelTunnelEngine,
+        apiToken: String,
+        rawScriptName: String,
+        uuid: String,
+        trojanPass: String,
+        adminPass: String = "admin1234",
+        wsPath: String = "/assets/v2/stream",
+        customDomain: String = "",
+        onProgress: (String) -> Unit = {}
+    ): DeployResult = withContext(Dispatchers.IO) {
+        val token = apiToken.trim()
+        if (token.length < 16) {
+            return@withContext DeployResult(false, message = "API Token معتبر نیست.")
+        }
+        val scriptName = rawScriptName.trim().lowercase()
+            .replace(Regex("[^a-z0-9-]"), "-")
+            .trim('-')
+            .take(63)
+            .ifBlank { "aria-edge" }
+
+        val authHeaders = mapOf(
+            "Authorization" to "Bearer $token",
+            "Accept" to "application/json"
+        )
+        var usedGas = false
+
+        onProgress("در حال دریافت Account ID کلودفلر...")
+        val accResp = request(engine, "https://api.cloudflare.com/client/v4/accounts?per_page=5", "GET", authHeaders)
+        usedGas = usedGas || accResp.viaGas
+        if (!accResp.ok) {
+            return@withContext DeployResult(
+                false,
+                viaGas = usedGas,
+                message = "خطا در احراز هویت کلودفلر (${extractCfError(accResp.body, accResp.code)})."
+            )
+        }
+        val accountId = runCatching {
+            JSONObject(accResp.body).optJSONArray("result")?.optJSONObject(0)?.optString("id").orEmpty()
+        }.getOrDefault("")
+        if (accountId.isBlank()) {
+            return@withContext DeployResult(false, viaGas = usedGas, message = "هیچ اکانتی روی این API Token پیدا نشد.")
+        }
+
+        onProgress("در حال دریافت ساب‌دامین workers.dev...")
+        val subResp = request(
+            engine,
+            "https://api.cloudflare.com/client/v4/accounts/$accountId/workers/subdomain",
+            "GET",
+            authHeaders
+        )
+        usedGas = usedGas || subResp.viaGas
+        val subdomain = runCatching {
+            JSONObject(subResp.body).optJSONObject("result")?.optString("subdomain").orEmpty()
+        }.getOrDefault("")
+        if (!subResp.ok || subdomain.isBlank()) {
+            return@withContext DeployResult(
+                false,
+                viaGas = usedGas,
+                message = "ساب‌دامین workers.dev پیدا نشد (${extractCfError(subResp.body, subResp.code)})."
+            )
+        }
+
+        onProgress("در حال آپلود ورکر اختصاصی ضد DPI و ضد 1101 «$scriptName»...")
+        val scriptCode = ScriptTemplates.generateAntiDpiVlessTrojanWorkerScript(
+            uuid = uuid,
+            trojanPass = trojanPass,
+            adminPass = adminPass,
+            wsPath = wsPath
+        )
+        val metadataJson = JSONObject().apply {
+            put("main_module", "worker.js")
+            put("compatibility_date", "2025-01-01")
+            put("compatibility_flags", JSONArray().apply { put("no_web_socket_compression") })
+        }.toString()
+
+        val boundary = "----AzarakhshAntiDpi${UUID.randomUUID().toString().replace("-", "")}"
+        val body = buildMultipartBody(boundary, metadataJson, scriptCode)
+        val upResp = request(
+            engine = engine,
+            url = "https://api.cloudflare.com/client/v4/accounts/$accountId/workers/scripts/$scriptName",
+            method = "PUT",
+            headers = authHeaders + ("Content-Type" to "multipart/form-data; boundary=$boundary"),
+            bodyBytes = body
+        )
+        usedGas = usedGas || upResp.viaGas
+        if (!upResp.ok) {
+            return@withContext DeployResult(
+                false,
+                viaGas = usedGas,
+                message = "خطا در آپلود ورکر ضد DPI: ${extractCfError(upResp.body, upResp.code)}"
+            )
+        }
+
+        onProgress("در حال فعال‌سازی آدرس workers.dev...")
+        val enResp = request(
+            engine = engine,
+            url = "https://api.cloudflare.com/client/v4/accounts/$accountId/workers/scripts/$scriptName/subdomain",
+            method = "POST",
+            headers = authHeaders + ("Content-Type" to "application/json"),
+            bodyBytes = """{"enabled":true}""".toByteArray(Charsets.UTF_8)
+        )
+        usedGas = usedGas || enResp.viaGas
+
+        var workerUrl = "https://$scriptName.$subdomain.workers.dev"
+        var domainNote = ""
+        val cleanDomain = customDomain.trim().lowercase()
+            .removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+        if (cleanDomain.isNotBlank() && cleanDomain.contains(".")) {
+            onProgress("در حال اتصال ساب‌دامین اختصاصی $cleanDomain...")
+            val zonesResp = request(
+                engine = engine,
+                url = "https://api.cloudflare.com/client/v4/zones?account.id=$accountId&per_page=50",
+                method = "GET",
+                headers = authHeaders
+            )
+            usedGas = usedGas || zonesResp.viaGas
+            val matchedZoneId = runCatching {
+                val arr = JSONObject(zonesResp.body).optJSONArray("result") ?: return@runCatching ""
+                var bestLen = -1
+                var bestId = ""
+                for (i in 0 until arr.length()) {
+                    val z = arr.optJSONObject(i) ?: continue
+                    val zName = z.optString("name").lowercase()
+                    val zId = z.optString("id")
+                    if (zName.isNotBlank() && zId.isNotBlank() &&
+                        (cleanDomain == zName || cleanDomain.endsWith(".$zName")) &&
+                        zName.length > bestLen
+                    ) {
+                        bestLen = zName.length
+                        bestId = zId
+                    }
+                }
+                bestId
+            }.getOrDefault("")
+
+            if (matchedZoneId.isNotBlank()) {
+                val domPayload = JSONObject().apply {
+                    put("environment", "production")
+                    put("hostname", cleanDomain)
+                    put("service", scriptName)
+                    put("zone_id", matchedZoneId)
+                }.toString()
+                val bindResp = request(
+                    engine = engine,
+                    url = "https://api.cloudflare.com/client/v4/accounts/$accountId/workers/domains",
+                    method = "PUT",
+                    headers = authHeaders + ("Content-Type" to "application/json"),
+                    bodyBytes = domPayload.toByteArray(Charsets.UTF_8)
+                )
+                usedGas = usedGas || bindResp.viaGas
+                if (bindResp.ok) {
+                    workerUrl = "https://$cleanDomain"
+                    domainNote = " (متصل به $cleanDomain)"
+                } else {
+                    domainNote = " (خطای اتصال دامین: ${extractCfError(bindResp.body, bindResp.code)}؛ از workers.dev استفاده شد)"
+                }
+            } else {
+                domainNote = " (زون دامین $cleanDomain در این اکانت پیدا نشد؛ از workers.dev استفاده شد)"
+            }
+        }
+
+        onProgress("در حال تست /ping ورکر ضد DPI...")
+        var pingOk = false
+        for (attempt in 1..4) {
+            delay(if (attempt == 1) 1500L else 2000L)
+            val pingResp = request(engine, "$workerUrl/ping", "GET", emptyMap())
+            if (pingResp.ok && pingResp.body.contains("\"ok\":true")) {
+                pingOk = true
+                break
+            }
+        }
+
+        return@withContext DeployResult(
+            ok = true,
+            workerUrl = workerUrl,
+            scriptName = scriptName,
+            accountId = accountId,
+            subdomain = subdomain,
+            viaGas = usedGas,
+            message = (if (pingOk) "ورکر ضد DPI با موفقیت دیپلوی و تایید شد" else "ورکر آپلود شد (ممکن است چند ثانیه طول بکشد فعال شود)") + domainNote
+        )
+    }
+
     suspend fun deployWorker(
         engine: ParallelTunnelEngine,
         apiToken: String,

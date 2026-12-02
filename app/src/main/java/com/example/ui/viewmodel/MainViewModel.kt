@@ -800,6 +800,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         syncManager.triggerSync("همگام‌سازی دستی")
     }
 
+    fun deployAntiDpiXrayWorker(apiToken: String, scriptName: String, customDomain: String = "") {
+        if (_cfDeployState.value.isDeploying) return
+        val secret = generatedSecret.value
+        val uuid = com.example.network.VlessConfigParser.deriveUuidFromSecret(secret)
+        val trojanPass = secret.ifBlank { uuid }.take(24)
+        val adminPass = "admin1234"
+        val wsPath = "/assets/v2/stream"
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _cfDeployState.value = CfDeployUiState(isDeploying = true, statusText = "شروع دیپلوی ورکر ضد DPI (Trojan/VLESS + لاگ زنده)...")
+            val res = com.example.network.CloudflareAutoDeployer.deployAntiDpiWorker(
+                engine = engine,
+                apiToken = apiToken,
+                rawScriptName = scriptName,
+                uuid = uuid,
+                trojanPass = trojanPass,
+                adminPass = adminPass,
+                wsPath = wsPath,
+                customDomain = customDomain,
+                onProgress = { step ->
+                    _cfDeployState.value = CfDeployUiState(isDeploying = true, statusText = step)
+                }
+            )
+            if (res.ok) {
+                settingsRepo.saveCfApiToken(
+                    token = apiToken,
+                    label = res.scriptName,
+                    accountId = res.accountId,
+                    subdomain = res.subdomain
+                )
+                val workerHost = res.workerUrl.removePrefix("https://").removePrefix("http://").substringBefore("/")
+                val cleanIp = cleanIps.value.firstOrNull { it.provider == IpProvider.CLOUDFLARE.name }?.ip ?: workerHost
+                val pathEnc = java.net.URLEncoder.encode(wsPath, "UTF-8")
+                val passEnc = java.net.URLEncoder.encode(trojanPass, "UTF-8")
+
+                val generatedLinks = listOf(
+                    "${res.scriptName}-Trojan-WS" to "trojan://$passEnc@$cleanIp:443?security=tls&sni=$workerHost&alpn=http%2F1.1&fp=chrome&type=ws&host=$workerHost&path=$pathEnc#${res.scriptName}-Trojan-WS",
+                    "${res.scriptName}-VLESS-WS" to "vless://$uuid@$cleanIp:443?encryption=none&security=tls&sni=$workerHost&alpn=http%2F1.1&fp=chrome&type=ws&host=$workerHost&path=$pathEnc#${res.scriptName}-VLESS-WS",
+                    "${res.scriptName}-Trojan-XHTTP" to "trojan://$passEnc@$cleanIp:443?security=tls&sni=$workerHost&alpn=h2&fp=chrome&type=xhttp&host=$workerHost&path=$pathEnc&mode=stream-one#${res.scriptName}-Trojan-XHTTP",
+                    "${res.scriptName}-VLESS-XHTTP" to "vless://$uuid@$cleanIp:443?encryption=none&security=tls&sni=$workerHost&alpn=h2&fp=chrome&type=xhttp&host=$workerHost&path=$pathEnc&mode=stream-one#${res.scriptName}-VLESS-XHTTP"
+                )
+                generatedLinks.forEachIndexed { idx, (label, rawUrl) ->
+                    val entity = ServerEndpointEntity(
+                        name = label,
+                        url = rawUrl,
+                        secretKey = "",
+                        type = EndpointType.VLESS.name,
+                        customSniHost = workerHost,
+                        customCleanIp = cleanIp,
+                        weight = 1,
+                        isParallelActive = idx == 0
+                    )
+                    repository.addOrUpdateServer(entity, isOnline = false)
+                }
+                TunnelLogger.i(
+                    LogCategory.CF_WS, "CF-ANTIDPI",
+                    "ورکر ضد DPI دیپلوی شد: ${res.workerUrl}/admin (رمز: $adminPass)",
+                    "لینک اشتراک: ${res.workerUrl}/sub?token=$uuid"
+                )
+                _cfDeployState.value = CfDeployUiState(
+                    isDeploying = false,
+                    statusText = "${res.message} • ۴ کانفیگ Trojan/VLESS اضافه شد (پنل: ${res.workerUrl}/admin)",
+                    deployedUrl = res.workerUrl,
+                    isError = false
+                )
+                showMessage("ورکر ضد DPI و ۴ کانفیگ Trojan/VLESS با موفقیت اضافه شدند")
+            } else {
+                _cfDeployState.value = CfDeployUiState(
+                    isDeploying = false,
+                    statusText = res.message,
+                    isError = true
+                )
+                showMessage(res.message, isError = true)
+            }
+        }
+    }
+
     fun deployCloudflareWorker(apiToken: String, scriptName: String, isTgx: Boolean = false) {
         if (_cfDeployState.value.isDeploying) return
         val secret = generatedSecret.value

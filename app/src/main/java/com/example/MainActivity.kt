@@ -481,6 +481,7 @@ fun ScriptTunnelApp(
                                 onSaveCfToken = vm::saveCfApiToken,
                                 onDeleteCfToken = vm::deleteCfApiToken,
                                 onDeployCloudflareWorker = vm::deployCloudflareWorker,
+                                onDeployAntiDpiWorker = vm::deployAntiDpiXrayWorker,
                                 darkTheme = settings.darkTheme,
                                 onToggleDarkTheme = vm::toggleDarkTheme,
                                 cleanIps = cleanIps,

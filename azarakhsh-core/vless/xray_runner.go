@@ -119,6 +119,7 @@ type XrayRuntimeOptions struct {
 	Fragment FragmentConfig
 	Mux      MuxConfig
 	FakeDNS  bool
+	LogLevel string
 }
 
 func (f FragmentConfig) normalized(security string) (packets, length, interval, maxSplit string) {
@@ -132,15 +133,15 @@ func (f FragmentConfig) normalized(security string) (packets, length, interval, 
 	}
 	length = strings.TrimSpace(f.Length)
 	if length == "" {
-		length = "50-100"
+		length = "10-20"
 	}
 	interval = strings.TrimSpace(f.Interval)
 	if interval == "" {
-		interval = "10-20"
+		interval = "5-15"
 	}
 	maxSplit = strings.TrimSpace(f.MaxSplit)
 	if maxSplit == "" {
-		maxSplit = "10"
+		maxSplit = "20"
 	}
 	return
 }
@@ -275,7 +276,7 @@ func buildTransportAndTLS(
 		sni = origHost
 	}
 	fp := strings.TrimSpace(q.Get("fp"))
-	if fp == "" && security == "reality" {
+	if fp == "" && (security == "reality" || security == "tls") {
 		fp = "chrome"
 	}
 
@@ -289,8 +290,17 @@ func buildTransportAndTLS(
 			tlsCfg["serverName"] = sni
 		}
 		alpn := splitCSV(q.Get("alpn"))
-		if len(alpn) == 0 && (network == "ws" || network == "httpupgrade") {
-			alpn = []string{"http/1.1"}
+		if network == "ws" || network == "httpupgrade" {
+			filtered := make([]string, 0, len(alpn))
+			for _, a := range alpn {
+				if !strings.EqualFold(a, "h3") {
+					filtered = append(filtered, a)
+				}
+			}
+			alpn = filtered
+			if len(alpn) == 0 {
+				alpn = []string{"http/1.1"}
+			}
 		}
 		if len(alpn) > 0 {
 			tlsCfg["alpn"] = alpn
@@ -1020,9 +1030,15 @@ func BuildXrayPoolConfigJSONWithRuntime(entries []PoolEntry, socksAddr string, o
 	}
 	routing["rules"] = rules
 
+	logLevel := strings.ToLower(strings.TrimSpace(opts.LogLevel))
+	switch logLevel {
+	case "debug", "info", "warning", "error", "none":
+	default:
+		logLevel = "warning"
+	}
 	cfg := map[string]any{
 		"log": map[string]any{
-			"loglevel": "warning",
+			"loglevel": logLevel,
 		},
 		"policy": map[string]any{
 			"levels": map[string]any{

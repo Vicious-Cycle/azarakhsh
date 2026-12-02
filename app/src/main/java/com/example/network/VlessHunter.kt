@@ -162,11 +162,11 @@ object VlessHunter {
      */
     suspend fun realDelayBatch(
         items: List<Pair<Long, Pair<String, String>>>,
-        enableFragment: Boolean = false,
+        enableFragment: Boolean = true,
         fragmentPackets: String = "auto",
-        fragmentLength: String = "50-100",
-        fragmentInterval: String = "10-20",
-        fragmentMaxSplit: String = "10",
+        fragmentLength: String = "10-20",
+        fragmentInterval: String = "5-15",
+        fragmentMaxSplit: String = "20",
         onResult: suspend (id: Long, ms: Int) -> Unit
     ) = withContext(Dispatchers.IO) {
         if (items.isEmpty()) return@withContext
@@ -283,6 +283,7 @@ object VlessHunter {
             }.apply { isDaemon = true }.start()
             val hostById = ready.associate { (id, rawUrl, _) -> id to (VlessConfigParser.parseLink(rawUrl)?.host ?: "?") }
             val failures = mutableListOf<String>()
+            val successes = mutableListOf<Pair<String, Int>>()
 
             pingProc.outputStream.bufferedWriter(Charsets.UTF_8).use { bw ->
                 for ((id, rawUrl, clean) in ready) {
@@ -306,6 +307,7 @@ object VlessHunter {
                     if (id == Long.MIN_VALUE) continue
                     val ms = obj.optInt("ms", -1)
                     seenIds.add(id)
+                    if (ms > 0) successes += (hostById[id] ?: id.toString()) to ms
                     if (ms <= 0 && failures.size < 8) failures += "${hostById[id] ?: id}: ${obj.optString("err").ifBlank { "no answer" }}"
                     onResult(id, ms)
                 }
@@ -321,9 +323,11 @@ object VlessHunter {
                     (failures + errTail.toList().takeLast(15)).joinToString("\n")
                 )
             } else {
+                val topRoutes = successes.sortedBy { it.second }.take(3).joinToString(" | ") { "${it.first}:${it.second}ms" }
                 TunnelLogger.i(
                     LogCategory.SYSTEM, "VLESS-PING",
-                    "real delay: ${seenIds.size}/${ready.size} پاسخ دریافت شد (exit=$exitCode)"
+                    "real delay: ${successes.size}/${ready.size} مسیر موفق (exit=$exitCode)",
+                    if (topRoutes.isNotEmpty()) "بهترین مسیرها: $topRoutes" else null
                 )
             }
         } catch (e: Exception) {

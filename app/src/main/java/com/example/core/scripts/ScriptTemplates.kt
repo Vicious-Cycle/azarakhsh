@@ -1553,4 +1553,1498 @@ export default {
             )
         }.getOrNull()
     }
+
+    fun generateAntiDpiVlessTrojanWorkerScript(
+        uuid: String,
+        trojanPass: String,
+        adminPass: String = "admin1234",
+        wsPath: String = "/assets/v2/stream"
+    ): String = """
+import { connect } from 'cloudflare:sockets';
+
+/**
+ * Worker اختصاصی ضد DPI، ضد خطای 1101 و مجهز به لاگ‌گیری زنده مسیر
+ * پشتیبانی کامل از Trojan و VLESS روی WebSocket (0-RTT) و XHTTP (stream-one)
+ * دارای صف متوالی بدون Race Condition، فیلتر مسیر WS_PATH، لاگ زنده (Ring Buffer) و پنل فارسی (RTL)
+ */
+
+const DEFAULTS = {
+  UUID: '$uuid',
+  TROJAN_PASS: '$trojanPass',
+  ADMIN_PASS: '$adminPass',
+  PROXY_IPS: 'ProxyIP.US.CMLiussss.net:443',
+  CLEAN_IPS: '104.16.132.229:443,104.17.147.22:443,172.64.155.12:443',
+  WS_PATH: '$wsPath',
+  ALPN: 'http/1.1',
+  FP: 'chrome',
+  SUB_NAME: 'AriaEdge',
+  ENABLE_PADDING: true,
+};
+
+const CONFIG_KEY = 'aria_edge_config_v1';
+const MAX_LOGS = 120;
+const LOG_BUFFER = [];
+const STATS = {
+  total: 0,
+  trojan: 0,
+  vless: 0,
+  ws: 0,
+  xhttp: 0,
+  directOk: 0,
+  fallbackOk: 0,
+  failed: 0,
+};
+
+function pushLog(entry) {
+  try {
+    LOG_BUFFER.unshift({
+      ts: new Date().toISOString(),
+      colo: entry.colo || '-',
+      transport: entry.transport || '-',
+      protocol: entry.protocol || '-',
+      target: entry.target || '-',
+      route: entry.route || '-',
+      status: entry.status || '-',
+      ttfbMs: typeof entry.ttfbMs === 'number' ? entry.ttfbMs : null,
+      detail: entry.detail || '',
+    });
+    if (LOG_BUFFER.length > MAX_LOGS) {
+      LOG_BUFFER.length = MAX_LOGS;
+    }
+  } catch (_) {}
+}
+
+// -------------------- ابزارهای رمزنگاری و باینری --------------------
+
+function sha224(ascii) {
+  function rightRotate(value, amount) {
+    return (value >>> amount) | (value << (32 - amount));
+  }
+  const maxWord = Math.pow(2, 32);
+  let i, j;
+  let result = '';
+  const words = [];
+
+  const hash = [
+    0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939,
+    0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
+  ];
+  const k = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+
+  const utf8 = new TextEncoder().encode(ascii);
+  let binStr = '';
+  for (let idx = 0; idx < utf8.length; idx++) {
+    binStr += String.fromCharCode(utf8[idx]);
+  }
+  const bitLen = binStr.length * 8;
+  binStr += '\x80';
+  while ((binStr.length % 64) - 56) binStr += '\x00';
+  for (i = 0; i < binStr.length; i++) {
+    j = binStr.charCodeAt(i);
+    if (j >> 8) return '';
+    words[i >> 2] |= j << (((3 - i) % 4) * 8);
+  }
+  words[words.length] = (bitLen / maxWord) | 0;
+  words[words.length] = bitLen;
+
+  for (j = 0; j < words.length;) {
+    const w = words.slice(j, (j += 16));
+    const oldHash = hash.slice(0);
+    for (i = 0; i < 64; i++) {
+      const w15 = w[i - 15], w2 = w[i - 2];
+      const a = hash[0], e = hash[4];
+      const temp1 = hash[7]
+        + (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25))
+        + ((e & hash[5]) ^ (~e & hash[6]))
+        + k[i]
+        + (w[i] = i < 16 ? w[i] : (
+          w[i - 16]
+          + (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3))
+          + w[i - 7]
+          + (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))
+        ) | 0);
+      const temp2 = (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22))
+        + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
+      hash[7] = hash[6];
+      hash[6] = hash[5];
+      hash[5] = hash[4];
+      hash[4] = (hash[3] + temp1) | 0;
+      hash[3] = hash[2];
+      hash[2] = hash[1];
+      hash[1] = hash[0];
+      hash[0] = (temp1 + temp2) | 0;
+    }
+    for (i = 0; i < 8; i++) {
+      hash[i] = (hash[i] + oldHash[i]) | 0;
+    }
+  }
+  for (i = 0; i < 7; i++) {
+    for (j = 3; j + 1; j--) {
+      const b = (hash[i] >> (j * 8)) & 255;
+      result += (b < 16 ? '0' : '') + b.toString(16);
+    }
+  }
+  return result;
+}
+
+function isValidUUID(uuid) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}${'$'}/i.test(uuid);
+}
+
+function stringifyUUID(arr, offset = 0) {
+  const hex = [];
+  for (let i = 0; i < 16; i++) {
+    hex.push((arr[offset + i] >>> 0).toString(16).padStart(2, '0'));
+  }
+  return (
+    hex.slice(0, 4).join('') + '-' +
+    hex.slice(4, 6).join('') + '-' +
+    hex.slice(6, 8).join('') + '-' +
+    hex.slice(8, 10).join('') + '-' +
+    hex.slice(10, 16).join('')
+  ).toLowerCase();
+}
+
+function base64ToArrayBuffer(base64Str) {
+  if (!base64Str) return { earlyData: null, error: null };
+  try {
+    const normalized = base64Str.replace(/-/g, '+').replace(/_/g, '/');
+    const binaryStr = atob(normalized);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) {
+      bytes[i] = binaryStr.charCodeAt(i);
+    }
+    return { earlyData: bytes.buffer, error: null };
+  } catch (error) {
+    return { earlyData: null, error };
+  }
+}
+
+function concatUint8Arrays(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function randomPaddingString(min = 16, max = 96) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const len = min + Math.floor(Math.random() * (max - min + 1));
+  let s = '';
+  for (let i = 0; i < len; i++) {
+    s += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return s;
+}
+
+function safeCloseWebSocket(ws) {
+  try {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      ws.close(1000, 'Normal Closure');
+    }
+  } catch (_) {}
+}
+
+function safeCloseSocket(sock) {
+  try {
+    if (sock && typeof sock.close === 'function') {
+      sock.close();
+    }
+  } catch (_) {}
+}
+
+// -------------------- مدیریت تنظیمات، مسیرها و KV --------------------
+
+async function loadConfig(env) {
+  const base = {
+    UUID: (env.UUID || DEFAULTS.UUID).trim(),
+    TROJAN_PASS: (env.TROJAN_PASS || env.PASSWORD || DEFAULTS.TROJAN_PASS).trim(),
+    ADMIN_PASS: (env.ADMIN_PASS || env.ADMIN || DEFAULTS.ADMIN_PASS).trim(),
+    PROXY_IPS: (env.PROXYIP || env.PROXY_IPS || DEFAULTS.PROXY_IPS).trim(),
+    CLEAN_IPS: (env.CLEAN_IPS || DEFAULTS.CLEAN_IPS).trim(),
+    WS_PATH: (env.WS_PATH || DEFAULTS.WS_PATH).trim(),
+    ALPN: (env.ALPN || DEFAULTS.ALPN).trim(),
+    FP: (env.FP || DEFAULTS.FP).trim(),
+    SUB_NAME: (env.SUB_NAME || DEFAULTS.SUB_NAME).trim(),
+    ENABLE_PADDING: env.ENABLE_PADDING !== 'false',
+    KV_BOUND: Boolean(env.KV),
+  };
+
+  if (env.KV) {
+    try {
+      const saved = await env.KV.get(CONFIG_KEY, 'json');
+      if (saved && typeof saved === 'object') {
+        return { ...base, ...saved, KV_BOUND: true };
+      }
+    } catch (_) {}
+  }
+  return base;
+}
+
+function isAllowedTunnelPath(pathname, configuredPath) {
+  const raw = (configuredPath || '/').trim();
+  const cleanCfg = ('/' + raw.replace(/^\/+|\/+${'$'}/g, ''));
+  const cleanReq = ('/' + pathname.replace(/^\/+|\/+${'$'}/g, ''));
+  if (cleanCfg === '/') return true;
+  return cleanReq === cleanCfg || cleanReq.startsWith(cleanCfg + '/');
+}
+
+function pickProxyEndpoint(proxyListStr, urlOverride) {
+  const source = (urlOverride || proxyListStr || DEFAULTS.PROXY_IPS).trim();
+  const candidates = source
+    .split(/[\n,;]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (candidates.length === 0) return { hostname: 'ProxyIP.US.CMLiussss.net', port: 443 };
+
+  const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+  if (chosen.startsWith('[')) {
+    const match = chosen.match(/^\[([^\]]+)\](?::(\d+))?${'$'}/);
+    if (match) {
+      return { hostname: match[1], port: Number(match[2] || 443) };
+    }
+  }
+  const lastColon = chosen.lastIndexOf(':');
+  if (lastColon > 0 && /^\d+${'$'}/.test(chosen.slice(lastColon + 1))) {
+    return {
+      hostname: chosen.slice(0, lastColon),
+      port: Number(chosen.slice(lastColon + 1)),
+    };
+  }
+  return { hostname: chosen, port: 443 };
+}
+
+function extractProxyOverride(url) {
+  const q = url.searchParams.get('proxyip');
+  if (q) return q;
+  const match = url.pathname.match(/proxyip=([^/&?#]+)/i);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+// -------------------- پارسر پروتکل‌ها (VLESS & Trojan) --------------------
+
+function parseVLESSHeader(buffer, expectedUUID) {
+  if (buffer.byteLength < 24) {
+    return { hasError: true, message: 'داده VLESS ناقص است' };
+  }
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  const version = bytes[0];
+  const uuidStr = stringifyUUID(bytes, 1);
+  if (uuidStr !== expectedUUID.toLowerCase()) {
+    return { hasError: true, message: 'UUID نامعتبر است' };
+  }
+
+  const optLen = bytes[17];
+  const cmdIndex = 18 + optLen;
+  if (cmdIndex + 4 > buffer.byteLength) {
+    return { hasError: true, message: 'هدر VLESS کوتاه است' };
+  }
+
+  const command = bytes[cmdIndex];
+  if (command !== 1 && command !== 2) {
+    return { hasError: true, message: `دستور پشتیبانی‌نشده: ${'$'}{command}` };
+  }
+
+  const portRemote = view.getUint16(cmdIndex + 1, false);
+  const addrType = bytes[cmdIndex + 3];
+  let addrIdx = cmdIndex + 4;
+  let addressRemote = '';
+
+  if (addrType === 1) {
+    if (addrIdx + 4 > buffer.byteLength) return { hasError: true, message: 'IPv4 ناقص' };
+    addressRemote = bytes.slice(addrIdx, addrIdx + 4).join('.');
+    addrIdx += 4;
+  } else if (addrType === 2) {
+    if (addrIdx + 1 > buffer.byteLength) return { hasError: true, message: 'طول دامنه ناقص' };
+    const domainLen = bytes[addrIdx];
+    addrIdx += 1;
+    if (addrIdx + domainLen > buffer.byteLength) return { hasError: true, message: 'دامنه ناقص' };
+    addressRemote = new TextDecoder().decode(bytes.slice(addrIdx, addrIdx + domainLen));
+    addrIdx += domainLen;
+  } else if (addrType === 3) {
+    if (addrIdx + 16 > buffer.byteLength) return { hasError: true, message: 'IPv6 ناقص' };
+    const parts = [];
+    for (let i = 0; i < 8; i++) {
+      parts.push(view.getUint16(addrIdx + i * 2, false).toString(16));
+    }
+    addressRemote = `[${'$'}{parts.join(':')}]`;
+    addrIdx += 16;
+  } else {
+    return { hasError: true, message: `نوع آدرس نامعتبر: ${'$'}{addrType}` };
+  }
+
+  return {
+    hasError: false,
+    protocol: 'vless',
+    isUDP: command === 2,
+    addressRemote,
+    portRemote,
+    rawDataIndex: addrIdx,
+    responseHeader: new Uint8Array([version, 0]),
+  };
+}
+
+function parseTrojanHeader(buffer, expectedHashHex) {
+  if (buffer.byteLength < 62) {
+    return { hasError: true, message: 'داده Trojan کوتاه است' };
+  }
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+
+  const receivedHash = new TextDecoder().decode(bytes.slice(0, 56)).toLowerCase();
+  if (receivedHash !== expectedHashHex.toLowerCase()) {
+    return { hasError: true, message: 'رمز Trojan نامعتبر است' };
+  }
+  if (bytes[56] !== 0x0d || bytes[57] !== 0x0a) {
+    return { hasError: true, message: 'فرمت CRLF اول Trojan اشتباه است' };
+  }
+
+  const command = bytes[58];
+  if (command !== 1 && command !== 3) {
+    return { hasError: true, message: `دستور Trojan پشتیبانی نمی‌شود: ${'$'}{command}` };
+  }
+
+  const addrType = bytes[59];
+  let idx = 60;
+  let addressRemote = '';
+
+  if (addrType === 1) {
+    if (idx + 4 > buffer.byteLength) return { hasError: true, message: 'IPv4 ناقص' };
+    addressRemote = bytes.slice(idx, idx + 4).join('.');
+    idx += 4;
+  } else if (addrType === 3) {
+    if (idx + 1 > buffer.byteLength) return { hasError: true, message: 'طول دامنه ناقص' };
+    const domainLen = bytes[idx];
+    idx += 1;
+    if (idx + domainLen > buffer.byteLength) return { hasError: true, message: 'دامنه ناقص' };
+    addressRemote = new TextDecoder().decode(bytes.slice(idx, idx + domainLen));
+    idx += domainLen;
+  } else if (addrType === 4) {
+    if (idx + 16 > buffer.byteLength) return { hasError: true, message: 'IPv6 ناقص' };
+    const parts = [];
+    for (let i = 0; i < 8; i++) {
+      parts.push(view.getUint16(idx + i * 2, false).toString(16));
+    }
+    addressRemote = `[${'$'}{parts.join(':')}]`;
+    idx += 16;
+  } else {
+    return { hasError: true, message: `ATYP نامعتبر در Trojan: ${'$'}{addrType}` };
+  }
+
+  if (idx + 4 > buffer.byteLength) {
+    return { hasError: true, message: 'پورت Trojan ناقص است' };
+  }
+  const portRemote = view.getUint16(idx, false);
+  idx += 2;
+
+  if (bytes[idx] !== 0x0d || bytes[idx + 1] !== 0x0a) {
+    return { hasError: true, message: 'فرمت CRLF دوم Trojan اشتباه است' };
+  }
+  idx += 2;
+
+  return {
+    hasError: false,
+    protocol: 'trojan',
+    isUDP: command === 3,
+    addressRemote,
+    portRemote,
+    rawDataIndex: idx,
+    responseHeader: null,
+  };
+}
+
+function parseAutoProtocol(buffer, uuid, trojanHash) {
+  if (buffer.byteLength >= 62) {
+    const bytes = new Uint8Array(buffer);
+    if (bytes[56] === 0x0d && bytes[57] === 0x0a) {
+      const trojanRes = parseTrojanHeader(buffer, trojanHash);
+      if (!trojanRes.hasError) return trojanRes;
+    }
+  }
+  return parseVLESSHeader(buffer, uuid);
+}
+
+// -------------------- مدیریت اتصال خروجی ضد 1101 --------------------
+
+async function pumpRemoteToSink(remoteSocket, sinkWrite, responseHeader, onFirstByte, onEmptyRetry) {
+  let headerSent = false;
+  let hasIncomingData = false;
+
+  try {
+    await remoteSocket.readable.pipeTo(
+      new WritableStream({
+        async write(chunk) {
+          if (!hasIncomingData) {
+            hasIncomingData = true;
+            if (typeof onFirstByte === 'function') onFirstByte();
+          }
+          const payload = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+          if (!headerSent && responseHeader) {
+            headerSent = true;
+            await sinkWrite(concatUint8Arrays(responseHeader, payload));
+          } else {
+            headerSent = true;
+            await sinkWrite(payload);
+          }
+        },
+        close() {},
+        abort() {},
+      })
+    );
+  } catch (_) {}
+
+  if (!hasIncomingData && typeof onEmptyRetry === 'function') {
+    await onEmptyRetry();
+  }
+  return hasIncomingData;
+}
+
+async function handleDNSOverHTTPS(udpChunk, sinkWrite, responseHeader) {
+  let headerSent = false;
+  try {
+    let offset = 0;
+    while (offset + 2 <= udpChunk.byteLength) {
+      const len = (udpChunk[offset] << 8) | udpChunk[offset + 1];
+      offset += 2;
+      if (offset + len > udpChunk.byteLength) break;
+      const dnsQuery = udpChunk.slice(offset, offset + len);
+      offset += len;
+
+      const resp = await fetch('https://1.1.1.1/dns-query', {
+        method: 'POST',
+        headers: { 'content-type': 'application/dns-message' },
+        body: dnsQuery,
+      });
+      if (!resp.ok) continue;
+      const ans = new Uint8Array(await resp.arrayBuffer());
+      const frame = new Uint8Array(2 + ans.length);
+      frame[0] = (ans.length >> 8) & 0xff;
+      frame[1] = ans.length & 0xff;
+      frame.set(ans, 2);
+
+      if (!headerSent && responseHeader) {
+        headerSent = true;
+        await sinkWrite(concatUint8Arrays(responseHeader, frame));
+      } else {
+        headerSent = true;
+        await sinkWrite(frame);
+      }
+    }
+  } catch (_) {}
+}
+
+// -------------------- هندلر WebSocket (بدون Race Condition + لاگ‌گیری) --------------------
+
+async function handleWebSocketUpgrade(request, config, proxyOverride) {
+  const pair = new WebSocketPair();
+  const [client, server] = Object.values(pair);
+  server.accept();
+
+  const startedAt = Date.now();
+  const colo = request.cf?.colo || '-';
+  const trojanHash = sha224(config.TROJAN_PASS);
+  const earlyDataHeader = request.headers.get('sec-websocket-protocol') || '';
+
+  STATS.total++;
+  STATS.ws++;
+
+  let remoteSocket = null;
+  let headerParsed = false;
+  let udpMode = false;
+  let closed = false;
+  let processingChain = Promise.resolve();
+
+  const sinkWrite = async (data) => {
+    if (closed || server.readyState !== WebSocket.OPEN) return;
+    server.send(data);
+  };
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    safeCloseSocket(remoteSocket);
+    safeCloseWebSocket(server);
+  };
+
+  const tryDial = async (host, port, initialData) => {
+    const s = connect({ hostname: host, port });
+    const w = s.writable.getWriter();
+    if (initialData && initialData.byteLength > 0) {
+      await w.write(initialData);
+    }
+    w.releaseLock();
+    return s;
+  };
+
+  const openRemoteAndStartPump = async (parsed, initialData) => {
+    const cleanAddr = parsed.addressRemote.replace(/^\[|\]${'$'}/g, '');
+    const targetLabel = `${'$'}{cleanAddr}:${'$'}{parsed.portRemote}`;
+    let activeSock = null;
+
+    try {
+      activeSock = await tryDial(cleanAddr, parsed.portRemote, initialData);
+      remoteSocket = activeSock;
+
+      pumpRemoteToSink(
+        activeSock,
+        sinkWrite,
+        parsed.responseHeader,
+        () => {
+          STATS.directOk++;
+          pushLog({
+            colo,
+            transport: 'WS',
+            protocol: parsed.protocol,
+            target: targetLabel,
+            route: 'direct',
+            status: 'ok',
+            ttfbMs: Date.now() - startedAt,
+            detail: earlyDataHeader ? '0-RTT' : '',
+          });
+        },
+        async () => {
+          if (closed) return;
+          safeCloseSocket(activeSock);
+          const fallback = pickProxyEndpoint(config.PROXY_IPS, proxyOverride);
+          try {
+            const retrySock = await tryDial(fallback.hostname, fallback.port, initialData);
+            remoteSocket = retrySock;
+            const ok = await pumpRemoteToSink(
+              retrySock,
+              sinkWrite,
+              parsed.responseHeader,
+              () => {
+                STATS.fallbackOk++;
+                pushLog({
+                  colo,
+                  transport: 'WS',
+                  protocol: parsed.protocol,
+                  target: targetLabel,
+                  route: 'proxyip',
+                  status: 'fallback_ok',
+                  ttfbMs: Date.now() - startedAt,
+                  detail: `${'$'}{fallback.hostname}:${'$'}{fallback.port}`,
+                });
+              },
+              null
+            );
+            if (!ok) {
+              STATS.failed++;
+              pushLog({
+                colo,
+                transport: 'WS',
+                protocol: parsed.protocol,
+                target: targetLabel,
+                route: 'proxyip',
+                status: 'empty_close',
+                ttfbMs: Date.now() - startedAt,
+                detail: `${'$'}{fallback.hostname}:${'$'}{fallback.port}`,
+              });
+            }
+          } catch (err) {
+            STATS.failed++;
+            pushLog({
+              colo,
+              transport: 'WS',
+              protocol: parsed.protocol,
+              target: targetLabel,
+              route: 'proxyip',
+              status: 'dial_fail',
+              ttfbMs: Date.now() - startedAt,
+              detail: `${'$'}{fallback.hostname}:${'$'}{fallback.port}`,
+            });
+            cleanup();
+          }
+        }
+      ).catch(() => cleanup());
+    } catch (_) {
+      safeCloseSocket(activeSock);
+      const fallback = pickProxyEndpoint(config.PROXY_IPS, proxyOverride);
+      try {
+        const retrySock = await tryDial(fallback.hostname, fallback.port, initialData);
+        remoteSocket = retrySock;
+        pumpRemoteToSink(
+          retrySock,
+          sinkWrite,
+          parsed.responseHeader,
+          () => {
+            STATS.fallbackOk++;
+            pushLog({
+              colo,
+              transport: 'WS',
+              protocol: parsed.protocol,
+              target: targetLabel,
+              route: 'proxyip',
+              status: 'fallback_ok',
+              ttfbMs: Date.now() - startedAt,
+              detail: `${'$'}{fallback.hostname}:${'$'}{fallback.port}`,
+            });
+          },
+          null
+        ).catch(() => cleanup());
+      } catch (_) {
+        STATS.failed++;
+        pushLog({
+          colo,
+          transport: 'WS',
+          protocol: parsed.protocol,
+          target: targetLabel,
+          route: 'proxyip',
+          status: 'dial_fail',
+          ttfbMs: Date.now() - startedAt,
+          detail: `${'$'}{fallback.hostname}:${'$'}{fallback.port}`,
+        });
+        cleanup();
+      }
+    }
+  };
+
+  const processChunkSequential = async (chunkBuffer) => {
+    if (closed) return;
+
+    if (udpMode) {
+      const bytes = chunkBuffer instanceof Uint8Array ? chunkBuffer : new Uint8Array(chunkBuffer);
+      await handleDNSOverHTTPS(bytes, sinkWrite, null);
+      return;
+    }
+
+    if (headerParsed) {
+      if (!remoteSocket) return;
+      try {
+        const w = remoteSocket.writable.getWriter();
+        await w.write(chunkBuffer);
+        w.releaseLock();
+      } catch (_) {
+        cleanup();
+      }
+      return;
+    }
+
+    const parsed = parseAutoProtocol(chunkBuffer, config.UUID, trojanHash);
+    if (parsed.hasError) {
+      STATS.failed++;
+      pushLog({
+        colo,
+        transport: 'WS',
+        protocol: 'unknown',
+        target: '-',
+        route: 'none',
+        status: 'auth_fail',
+        ttfbMs: Date.now() - startedAt,
+        detail: parsed.message,
+      });
+      cleanup();
+      return;
+    }
+    headerParsed = true;
+    if (parsed.protocol === 'trojan') STATS.trojan++;
+    else STATS.vless++;
+
+    const initialPayload = chunkBuffer.slice(parsed.rawDataIndex);
+    if (parsed.isUDP) {
+      if (parsed.portRemote === 53) {
+        udpMode = true;
+        STATS.directOk++;
+        pushLog({
+          colo,
+          transport: 'WS',
+          protocol: parsed.protocol,
+          target: '1.1.1.1:53',
+          route: 'doh',
+          status: 'ok',
+          ttfbMs: Date.now() - startedAt,
+          detail: 'UDP DNS',
+        });
+        await handleDNSOverHTTPS(new Uint8Array(initialPayload), sinkWrite, parsed.responseHeader);
+      } else {
+        cleanup();
+      }
+      return;
+    }
+
+    await openRemoteAndStartPump(parsed, initialPayload);
+  };
+
+  const enqueueChunk = (buf) => {
+    processingChain = processingChain
+      .then(() => processChunkSequential(buf))
+      .catch(() => cleanup());
+  };
+
+  if (earlyDataHeader) {
+    const { earlyData, error } = base64ToArrayBuffer(earlyDataHeader);
+    if (!error && earlyData && earlyData.byteLength > 0) {
+      enqueueChunk(earlyData);
+    }
+  }
+
+  server.addEventListener('message', (event) => {
+    const data = event.data;
+    if (typeof data === 'string') return;
+    const buf = data instanceof ArrayBuffer ? data : data.buffer;
+    enqueueChunk(buf);
+  });
+
+  server.addEventListener('close', cleanup);
+  server.addEventListener('error', cleanup);
+
+  const headers = new Headers();
+  if (config.ENABLE_PADDING) {
+    headers.set('X-Padding', randomPaddingString(24, 80));
+  }
+
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+    headers,
+  });
+}
+
+// -------------------- هندلر XHTTP (Stream-One + لاگ‌گیری) --------------------
+
+async function handleXHTTPStream(request, config, proxyOverride) {
+  if (!request.body) {
+    return new Response('Bad Request', { status: 400 });
+  }
+
+  const startedAt = Date.now();
+  const colo = request.cf?.colo || '-';
+  STATS.total++;
+  STATS.xhttp++;
+
+  const trojanHash = sha224(config.TROJAN_PASS);
+  const { readable, writable } = new TransformStream();
+  const sinkWriter = writable.getWriter();
+  let remoteSocket = null;
+  let closed = false;
+
+  const sinkWrite = async (data) => {
+    if (closed) return;
+    await sinkWriter.write(data);
+  };
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    safeCloseSocket(remoteSocket);
+    try { sinkWriter.close(); } catch (_) {}
+  };
+
+  const reader = request.body.getReader();
+
+  (async () => {
+    try {
+      let headerParsed = false;
+      let bufferAcc = new Uint8Array(0);
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+
+        if (!headerParsed) {
+          bufferAcc = concatUint8Arrays(bufferAcc, value);
+          if (bufferAcc.byteLength < 24) continue;
+
+          const parsed = parseAutoProtocol(bufferAcc.buffer, config.UUID, trojanHash);
+          if (parsed.hasError) {
+            STATS.failed++;
+            pushLog({
+              colo,
+              transport: 'XHTTP',
+              protocol: 'unknown',
+              target: '-',
+              route: 'none',
+              status: 'auth_fail',
+              ttfbMs: Date.now() - startedAt,
+              detail: parsed.message,
+            });
+            cleanup();
+            return;
+          }
+          headerParsed = true;
+          if (parsed.protocol === 'trojan') STATS.trojan++;
+          else STATS.vless++;
+
+          const initialPayload = bufferAcc.slice(parsed.rawDataIndex);
+          bufferAcc = new Uint8Array(0);
+
+          if (parsed.isUDP) {
+            if (parsed.portRemote === 53) {
+              STATS.directOk++;
+              pushLog({
+                colo,
+                transport: 'XHTTP',
+                protocol: parsed.protocol,
+                target: '1.1.1.1:53',
+                route: 'doh',
+                status: 'ok',
+                ttfbMs: Date.now() - startedAt,
+                detail: 'UDP DNS',
+              });
+              await handleDNSOverHTTPS(initialPayload, sinkWrite, parsed.responseHeader);
+            }
+            cleanup();
+            return;
+          }
+
+          const cleanAddr = parsed.addressRemote.replace(/^\[|\]${'$'}/g, '');
+          const targetLabel = `${'$'}{cleanAddr}:${'$'}{parsed.portRemote}`;
+          const tryDial = async (host, port) => {
+            const s = connect({ hostname: host, port });
+            const w = s.writable.getWriter();
+            if (initialPayload.byteLength > 0) await w.write(initialPayload);
+            w.releaseLock();
+            return s;
+          };
+
+          let usedFallback = false;
+          let fallbackInfo = '';
+          try {
+            remoteSocket = await tryDial(cleanAddr, parsed.portRemote);
+          } catch (_) {
+            usedFallback = true;
+            const fallback = pickProxyEndpoint(config.PROXY_IPS, proxyOverride);
+            fallbackInfo = `${'$'}{fallback.hostname}:${'$'}{fallback.port}`;
+            remoteSocket = await tryDial(fallback.hostname, fallback.port);
+          }
+
+          pumpRemoteToSink(
+            remoteSocket,
+            sinkWrite,
+            parsed.responseHeader,
+            () => {
+              if (usedFallback) STATS.fallbackOk++;
+              else STATS.directOk++;
+              pushLog({
+                colo,
+                transport: 'XHTTP',
+                protocol: parsed.protocol,
+                target: targetLabel,
+                route: usedFallback ? 'proxyip' : 'direct',
+                status: usedFallback ? 'fallback_ok' : 'ok',
+                ttfbMs: Date.now() - startedAt,
+                detail: fallbackInfo,
+              });
+            },
+            async () => {
+              if (usedFallback) return;
+              safeCloseSocket(remoteSocket);
+              const fallback = pickProxyEndpoint(config.PROXY_IPS, proxyOverride);
+              const fbLabel = `${'$'}{fallback.hostname}:${'$'}{fallback.port}`;
+              try {
+                const retrySock = await tryDial(fallback.hostname, fallback.port);
+                remoteSocket = retrySock;
+                await pumpRemoteToSink(
+                  retrySock,
+                  sinkWrite,
+                  parsed.responseHeader,
+                  () => {
+                    STATS.fallbackOk++;
+                    pushLog({
+                      colo,
+                      transport: 'XHTTP',
+                      protocol: parsed.protocol,
+                      target: targetLabel,
+                      route: 'proxyip',
+                      status: 'fallback_ok',
+                      ttfbMs: Date.now() - startedAt,
+                      detail: fbLabel,
+                    });
+                  },
+                  null
+                );
+              } catch (_) {
+                STATS.failed++;
+                pushLog({
+                  colo,
+                  transport: 'XHTTP',
+                  protocol: parsed.protocol,
+                  target: targetLabel,
+                  route: 'proxyip',
+                  status: 'dial_fail',
+                  ttfbMs: Date.now() - startedAt,
+                  detail: fbLabel,
+                });
+              }
+            }
+          ).finally(cleanup);
+        } else if (remoteSocket) {
+          const w = remoteSocket.writable.getWriter();
+          await w.write(value);
+          w.releaseLock();
+        }
+      }
+    } catch (_) {
+      cleanup();
+    }
+  })();
+
+  const headers = new Headers({
+    'Content-Type': 'application/octet-stream',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    'X-Accel-Buffering': 'no',
+  });
+  if (config.ENABLE_PADDING) {
+    headers.set('X-Padding', randomPaddingString(32, 110));
+  }
+
+  return new Response(readable, { status: 200, headers });
+}
+
+// -------------------- تولید لینک‌های کانفیگ و اشتراک --------------------
+
+function buildSubscriptionLinks(host, config) {
+  const cleanIPs = config.CLEAN_IPS
+    .split(/[\n,;]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const targets = cleanIPs.length > 0 ? cleanIPs : [`${'$'}{host}:443`];
+  const pathClean = config.WS_PATH.startsWith('/') ? config.WS_PATH : `/${'$'}{config.WS_PATH}`;
+  const pathEnc = encodeURIComponent(pathClean);
+  const alpnEnc = encodeURIComponent(config.ALPN);
+  const links = [];
+
+  targets.forEach((entry, idx) => {
+    let ip = entry;
+    let port = '443';
+    if (entry.startsWith('[')) {
+      const m = entry.match(/^\[([^\]]+)\](?::(\d+))?${'$'}/);
+      if (m) { ip = `[${'$'}{m[1]}]`; port = m[2] || '443'; }
+    } else {
+      const c = entry.lastIndexOf(':');
+      if (c > 0 && /^\d+${'$'}/.test(entry.slice(c + 1))) {
+        ip = entry.slice(0, c);
+        port = entry.slice(c + 1);
+      }
+    }
+    const labelBase = `${'$'}{config.SUB_NAME}-${'$'}{idx + 1}`;
+
+    links.push(
+      `trojan://${'$'}{encodeURIComponent(config.TROJAN_PASS)}@${'$'}{ip}:${'$'}{port}?security=tls&sni=${'$'}{host}&alpn=${'$'}{alpnEnc}&fp=${'$'}{config.FP}&type=ws&host=${'$'}{host}&path=${'$'}{pathEnc}#${'$'}{encodeURIComponent(labelBase + '-Trojan-WS')}`
+    );
+    links.push(
+      `vless://${'$'}{config.UUID}@${'$'}{ip}:${'$'}{port}?encryption=none&security=tls&sni=${'$'}{host}&alpn=${'$'}{alpnEnc}&fp=${'$'}{config.FP}&type=ws&host=${'$'}{host}&path=${'$'}{pathEnc}#${'$'}{encodeURIComponent(labelBase + '-VLESS-WS')}`
+    );
+    links.push(
+      `trojan://${'$'}{encodeURIComponent(config.TROJAN_PASS)}@${'$'}{ip}:${'$'}{port}?security=tls&sni=${'$'}{host}&alpn=h2&fp=${'$'}{config.FP}&type=xhttp&host=${'$'}{host}&path=${'$'}{pathEnc}&mode=stream-one#${'$'}{encodeURIComponent(labelBase + '-Trojan-XHTTP')}`
+    );
+    links.push(
+      `vless://${'$'}{config.UUID}@${'$'}{ip}:${'$'}{port}?encryption=none&security=tls&sni=${'$'}{host}&alpn=h2&fp=${'$'}{config.FP}&type=xhttp&host=${'$'}{host}&path=${'$'}{pathEnc}&mode=stream-one#${'$'}{encodeURIComponent(labelBase + '-VLESS-XHTTP')}`
+    );
+  });
+
+  return links;
+}
+
+// -------------------- صفحات HTML استتار، ورود و پنل فارسی --------------------
+
+function renderCamouflagePage() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Welcome to Edge Gateway</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+  .card { background: #1e293b; padding: 2.5rem; border-radius: 16px; max-width: 440px; text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.4); border: 1px solid #334155; }
+  h1 { margin: 0 0 0.75rem; font-size: 1.5rem; color: #38bdf8; }
+  p { color: #94a3b8; line-height: 1.6; font-size: 0.95rem; }
+  .badge { display: inline-block; margin-top: 1rem; padding: 0.35rem 0.9rem; border-radius: 999px; background: #065f46; color: #6ee7b7; font-size: 0.8rem; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Edge Static Service</h1>
+    <p>All distributed edge nodes are operating normally. Please use the authorized API endpoint for service requests.</p>
+    <span class="badge">Status: Operational (200 OK)</span>
+  </div>
+</body>
+</html>`;
+}
+
+function renderLoginPage(errorMsg = '') {
+  return `<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ورود به پنل مدیریت</title>
+<style>
+  * { box-sizing: border-box; font-family: Tahoma, Vazirmatn, system-ui, sans-serif; }
+  body { margin: 0; min-height: 100vh; background: #0b1120; color: #f1f5f9; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .box { width: 100%; max-width: 380px; background: #1e293b; border: 1px solid #334155; border-radius: 18px; padding: 28px; box-shadow: 0 20px 45px rgba(0,0,0,0.45); }
+  h2 { margin: 0 0 8px; font-size: 1.3rem; color: #38bdf8; text-align: center; }
+  p.sub { margin: 0 0 20px; font-size: 0.85rem; color: #94a3b8; text-align: center; }
+  input { width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 0.95rem; margin-bottom: 14px; text-align: left; direction: ltr; }
+  button { width: 100%; padding: 12px; border: none; border-radius: 10px; background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; font-weight: bold; font-size: 0.95rem; cursor: pointer; }
+  .err { background: #7f1d1d; color: #fecaca; padding: 10px; border-radius: 8px; font-size: 0.85rem; margin-bottom: 14px; text-align: center; }
+</style>
+</head>
+<body>
+  <form class="box" method="POST" action="/login">
+    <h2>پنل مدیریت تانل</h2>
+    <p class="sub">رمز عبور ادمین را وارد کنید</p>
+    ${'$'}{errorMsg ? `<div class="err">${'$'}{errorMsg}</div>` : ''}
+    <input type="password" name="password" placeholder="Admin Password" required autofocus>
+    <button type="submit">ورود</button>
+  </form>
+</body>
+</html>`;
+}
+
+function renderAdminPage(host, config) {
+  const links = buildSubscriptionLinks(host, config);
+  const subUrl = `https://${'$'}{host}/sub?token=${'$'}{encodeURIComponent(config.UUID)}`;
+  const linksText = links.join('\n');
+
+  return `<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>پنل مدیریت اختصاصی ضد DPI</title>
+<style>
+  * { box-sizing: border-box; font-family: Tahoma, Vazirmatn, system-ui, sans-serif; }
+  body { margin: 0; background: #0b1120; color: #e2e8f0; padding: 20px 14px 50px; }
+  .wrap { max-width: 880px; margin: 0 auto; }
+  .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 10px; }
+  .header h1 { margin: 0; font-size: 1.25rem; color: #38bdf8; }
+  .badge { font-size: 0.78rem; padding: 5px 12px; border-radius: 999px; background: ${'$'}{config.KV_BOUND ? '#065f46' : '#78350f'}; color: ${'$'}{config.KV_BOUND ? '#6ee7b7' : '#fde68a'}; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 20px; margin-bottom: 18px; }
+  .card h2 { margin: 0 0 14px; font-size: 1.05rem; color: #f8fafc; border-bottom: 1px solid #334155; padding-bottom: 10px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+  label { display: block; font-size: 0.83rem; color: #cbd5e1; margin-bottom: 6px; }
+  input, textarea, select { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.88rem; direction: ltr; text-align: left; }
+  textarea { min-height: 78px; resize: vertical; }
+  .row-actions { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; align-items: center; }
+  button { padding: 9px 16px; border: none; border-radius: 10px; font-weight: bold; font-size: 0.85rem; cursor: pointer; }
+  .btn-primary { background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; }
+  .btn-sec { background: #334155; color: #f1f5f9; }
+  .btn-ok { background: #059669; color: #fff; }
+  .btn-danger { background: #dc2626; color: #fff; }
+  .msg { display: none; padding: 10px 14px; border-radius: 10px; margin-top: 12px; font-size: 0.85rem; }
+  .sub-box { background: #0f172a; border: 1px dashed #38bdf8; padding: 12px; border-radius: 10px; font-size: 0.83rem; word-break: break-all; direction: ltr; text-align: left; margin-bottom: 12px; }
+  .hint { font-size: 0.78rem; color: #94a3b8; margin-top: 8px; line-height: 1.6; }
+  .stats-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .stat-pill { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 6px 12px; font-size: 0.8rem; }
+  .table-wrap { overflow-x: auto; border: 1px solid #334155; border-radius: 10px; background: #0f172a; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.79rem; direction: ltr; text-align: left; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid #1e293b; white-space: nowrap; }
+  th { background: #172033; color: #94a3b8; font-weight: bold; }
+  .st-ok { color: #34d399; font-weight: bold; }
+  .st-fb { color: #fbbf24; font-weight: bold; }
+  .st-err { color: #f87171; font-weight: bold; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <h1>پنل اختصاصی تانل کلودفلر (ضد 1101 و DPI)</h1>
+    <span class="badge">${'$'}{config.KV_BOUND ? 'حافظه KV متصل است' : 'حالت بدون KV (تنظیمات با متغیر محیطی)'}</span>
+  </div>
+
+  <div class="card">
+    <h2>تنظیمات هسته و گذر از DPI</h2>
+    <form id="cfgForm">
+      <div class="grid">
+        <div>
+          <label>نام اشتراک (Prefix)</label>
+          <input name="SUB_NAME" value="${'$'}{config.SUB_NAME}">
+        </div>
+        <div>
+          <label>مسیر استتار (Path)</label>
+          <input name="WS_PATH" value="${'$'}{config.WS_PATH}">
+        </div>
+        <div>
+          <label>UUID (برای VLESS)</label>
+          <input id="uuidInput" name="UUID" value="${'$'}{config.UUID}">
+        </div>
+        <div>
+          <label>رمز عبور Trojan (پیشنهادی برای ایران)</label>
+          <input name="TROJAN_PASS" value="${'$'}{config.TROJAN_PASS}">
+        </div>
+        <div>
+          <label>ALPN پیشنهادی</label>
+          <select name="ALPN">
+            <option value="http/1.1" ${'$'}{config.ALPN === 'http/1.1' ? 'selected' : ''}>http/1.1 (پایدارترین برای WS)</option>
+            <option value="h2,http/1.1" ${'$'}{config.ALPN === 'h2,http/1.1' ? 'selected' : ''}>h2,http/1.1</option>
+            <option value="h2" ${'$'}{config.ALPN === 'h2' ? 'selected' : ''}>h2 (مناسب XHTTP)</option>
+          </select>
+        </div>
+        <div>
+          <label>اثر انگشت TLS (Fingerprint)</label>
+          <select name="FP">
+            <option value="chrome" ${'$'}{config.FP === 'chrome' ? 'selected' : ''}>chrome</option>
+            <option value="firefox" ${'$'}{config.FP === 'firefox' ? 'selected' : ''}>firefox</option>
+            <option value="safari" ${'$'}{config.FP === 'safari' ? 'selected' : ''}>safari</option>
+            <option value="randomized" ${'$'}{config.FP === 'randomized' ? 'selected' : ''}>randomized</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="margin-top:14px">
+        <label>ProxyIP ها (جداشده با ویرگول یا خط جدید - برای Fallback خودکار)</label>
+        <textarea name="PROXY_IPS">${'$'}{config.PROXY_IPS}</textarea>
+      </div>
+
+      <div style="margin-top:14px">
+        <label>آی‌پی‌های تمیز کلودفلر (برای تولید خودکار کانفیگ در اشتراک)</label>
+        <textarea name="CLEAN_IPS">${'$'}{config.CLEAN_IPS}</textarea>
+      </div>
+
+      <div style="margin-top:14px">
+        <label>رمز ورود به پنل ادمین</label>
+        <input type="password" name="ADMIN_PASS" value="${'$'}{config.ADMIN_PASS}">
+      </div>
+
+      <div class="row-actions">
+        <button type="submit" class="btn-primary">ذخیره تنظیمات</button>
+        <button type="button" class="btn-sec" onclick="genUUID()">ساخت UUID جدید</button>
+        <button type="button" class="btn-danger" onclick="logout()">خروج</button>
+      </div>
+      <div id="statusMsg" class="msg"></div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>لاگ زنده و عیب‌یابی مسیر (سمت ورکر)</h2>
+    <div id="statsRow" class="stats-row">در حال بارگذاری...</div>
+    <div class="row-actions" style="margin-top:0;margin-bottom:12px">
+      <button type="button" class="btn-primary" onclick="loadLogs()">به‌روزرسانی لاگ</button>
+      <button type="button" class="btn-sec" id="autoBtn" onclick="toggleAutoLogs()">تازه‌سازی خودکار: روشن</button>
+      <button type="button" class="btn-danger" onclick="clearLogs()">پاک کردن لاگ‌ها</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Colo</th>
+            <th>Proto</th>
+            <th>Target</th>
+            <th>Route</th>
+            <th>TTFB</th>
+            <th>Status</th>
+            <th>Detail</th>
+          </tr>
+        </thead>
+        <tbody id="logsBody"></tbody>
+      </table>
+    </div>
+    <p class="hint">راهنمای عیب‌یابی سریع: اگر هنگام تلاش برای اتصال با آذرخش هیچ سطری اینجا ثبت نمی‌شود، بسته شما قبل از رسیدن به کلودفلر (توسط DPI روی TLS یا آی‌پی) قطع شده است. اگر <b>path_blocked</b> می‌بینید، مسیر تنظیم‌شده در کلاینت با <b>WS_PATH</b> یکی نیست. اگر <b>dial_fail</b> می‌بینید، <b>ProxyIP</b> پاسخ نمی‌دهد.</p>
+  </div>
+
+  <div class="card">
+    <h2>لینک اشتراک و کانفیگ‌های آماده</h2>
+    <label>لینک اشتراک Base64 (برای v2rayNG / Happ / اپ شما):</label>
+    <div class="sub-box" id="subUrlBox">${'$'}{subUrl}</div>
+    <button type="button" class="btn-ok" onclick="copyText('${'$'}{subUrl}')">کپی لینک اشتراک</button>
+
+    <div style="margin-top:16px">
+      <label>کانفیگ‌های تکی (Trojan + VLESS روی WS و XHTTP):</label>
+      <textarea id="linksBox" style="min-height:160px" readonly>${'$'}{linksText}</textarea>
+    </div>
+    <div class="row-actions">
+      <button type="button" class="btn-sec" onclick="copyText(document.getElementById('linksBox').value)">کپی همه کانفیگ‌ها</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let autoLogs = true;
+function genUUID() {
+  document.getElementById('uuidInput').value = crypto.randomUUID();
+}
+function copyText(txt) {
+  navigator.clipboard.writeText(txt).then(() => alert('کپی شد!'));
+}
+function logout() {
+  document.cookie = 'aria_auth=; Path=/; Max-Age=0';
+  location.href = '/login';
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function loadLogs() {
+  try {
+    const res = await fetch('/api/logs');
+    const data = await res.json();
+    if (!data.ok) return;
+    const s = data.stats || {};
+    document.getElementById('statsRow').innerHTML =
+      '<div class="stat-pill">کل: <b>' + (s.total||0) + '</b></div>' +
+      '<div class="stat-pill">موفق مستقیم: <b class="st-ok">' + (s.directOk||0) + '</b></div>' +
+      '<div class="stat-pill">موفق با ProxyIP: <b class="st-fb">' + (s.fallbackOk||0) + '</b></div>' +
+      '<div class="stat-pill">ناموفق: <b class="st-err">' + (s.failed||0) + '</b></div>' +
+      '<div class="stat-pill">Trojan: <b>' + (s.trojan||0) + '</b> | VLESS: <b>' + (s.vless||0) + '</b></div>';
+
+    const rows = (data.logs || []).map((l) => {
+      const cls = l.status === 'ok' ? 'st-ok' : (l.status === 'fallback_ok' ? 'st-fb' : 'st-err');
+      const t = l.ts ? l.ts.slice(11, 19) : '-';
+      return '<tr>' +
+        '<td>' + esc(t) + '</td>' +
+        '<td>' + esc(l.colo) + '</td>' +
+        '<td>' + esc(l.transport + '/' + l.protocol) + '</td>' +
+        '<td>' + esc(l.target) + '</td>' +
+        '<td>' + esc(l.route) + '</td>' +
+        '<td>' + (l.ttfbMs !== null ? esc(l.ttfbMs + ' ms') : '-') + '</td>' +
+        '<td class="' + cls + '">' + esc(l.status) + '</td>' +
+        '<td>' + esc(l.detail) + '</td>' +
+      '</tr>';
+    }).join('');
+    document.getElementById('logsBody').innerHTML = rows || '<tr><td colspan="8" style="text-align:center;color:#94a3b8">هنوز اتصالی در این نود ثبت نشده است</td></tr>';
+  } catch (_) {}
+}
+async function clearLogs() {
+  await fetch('/api/logs/clear', { method: 'POST' });
+  loadLogs();
+}
+function toggleAutoLogs() {
+  autoLogs = !autoLogs;
+  document.getElementById('autoBtn').textContent = 'تازه‌سازی خودکار: ' + (autoLogs ? 'روشن' : 'خاموش');
+}
+setInterval(() => { if (autoLogs) loadLogs(); }, 3000);
+loadLogs();
+
+document.getElementById('cfgForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const payload = Object.fromEntries(fd.entries());
+  const msg = document.getElementById('statusMsg');
+  try {
+    const res = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    msg.style.display = 'block';
+    msg.style.background = data.ok ? '#065f46' : '#7f1d1d';
+    msg.style.color = '#fff';
+    msg.textContent = data.message;
+    if (data.ok) setTimeout(() => location.reload(), 900);
+  } catch (err) {
+    msg.style.display = 'block';
+    msg.style.background = '#7f1d1d';
+    msg.textContent = 'خطا در ارتباط با ورکر';
+  }
+});
+</script>
+</body>
+</html>`;
+}
+
+function isAuthorized(request, config) {
+  const cookie = request.headers.get('cookie') || '';
+  const match = cookie.match(/aria_auth=([^;]+)/);
+  if (!match) return false;
+  return decodeURIComponent(match[1]) === sha224(config.ADMIN_PASS);
+}
+
+// -------------------- نقطه ورود اصلی Worker --------------------
+
+export default {
+  async fetch(request, env, ctx) {
+    try {
+      const url = new URL(request.url);
+      const host = request.headers.get('Host') || url.hostname;
+      const config = await loadConfig(env);
+      const proxyOverride = extractProxyOverride(url);
+      const pathAllowed = isAllowedTunnelPath(url.pathname, config.WS_PATH);
+      const colo = request.cf?.colo || '-';
+
+      // ۱. هندل کردن ترافیک WebSocket
+      const upgradeHeader = request.headers.get('Upgrade');
+      if (upgradeHeader && upgradeHeader.toLowerCase() === 'websocket') {
+        if (!pathAllowed) {
+          STATS.total++;
+          STATS.failed++;
+          pushLog({
+            colo,
+            transport: 'WS',
+            protocol: '-',
+            target: url.pathname,
+            route: 'none',
+            status: 'path_blocked',
+            ttfbMs: 0,
+            detail: `expected ${'$'}{config.WS_PATH}`,
+          });
+          return new Response(renderCamouflagePage(), {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return await handleWebSocketUpgrade(request, config, proxyOverride);
+      }
+
+      // ۲. هندل کردن ترافیک XHTTP (stream-one)
+      if (
+        (request.method === 'POST' || request.method === 'PUT') &&
+        !url.pathname.startsWith('/login') &&
+        !url.pathname.startsWith('/api/')
+      ) {
+        if (!pathAllowed) {
+          STATS.total++;
+          STATS.failed++;
+          pushLog({
+            colo,
+            transport: 'XHTTP',
+            protocol: '-',
+            target: url.pathname,
+            route: 'none',
+            status: 'path_blocked',
+            ttfbMs: 0,
+            detail: `expected ${'$'}{config.WS_PATH}`,
+          });
+          return new Response(renderCamouflagePage(), {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return await handleXHTTPStream(request, config, proxyOverride);
+      }
+
+      // ۰. تست سلامت برای آپلود خودکار آذرخش
+      if (url.pathname === '/ping') {
+        return Response.json({ ok: true, service: 'aria-edge', logs: LOG_BUFFER.length });
+      }
+
+      // ۳. مسیر ورود
+      if (url.pathname === '/login') {
+        if (request.method === 'POST') {
+          const form = await request.formData();
+          const pass = String(form.get('password') || '');
+          if (pass === config.ADMIN_PASS) {
+            const token = sha224(config.ADMIN_PASS);
+            return new Response(null, {
+              status: 302,
+              headers: {
+                Location: '/admin',
+                'Set-Cookie': `aria_auth=${'$'}{encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800`,
+              },
+            });
+          }
+          return new Response(renderLoginPage('رمز عبور اشتباه است'), {
+            status: 401,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response(renderLoginPage(), {
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+
+      // ۴. پنل ادمین فارسی
+      if (url.pathname === '/admin') {
+        if (!isAuthorized(request, config)) {
+          return Response.redirect(`https://${'$'}{host}/login`, 302);
+        }
+        return new Response(renderAdminPage(host, config), {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+
+      // ۵. API لاگ‌های زنده
+      if (url.pathname === '/api/logs' && request.method === 'GET') {
+        if (!isAuthorized(request, config)) {
+          return Response.json({ ok: false, message: 'عدم دسترسی' }, { status: 401 });
+        }
+        return Response.json({ ok: true, stats: STATS, logs: LOG_BUFFER });
+      }
+
+      if (url.pathname === '/api/logs/clear' && request.method === 'POST') {
+        if (!isAuthorized(request, config)) {
+          return Response.json({ ok: false, message: 'عدم دسترسی' }, { status: 401 });
+        }
+        LOG_BUFFER.length = 0;
+        STATS.total = 0;
+        STATS.trojan = 0;
+        STATS.vless = 0;
+        STATS.ws = 0;
+        STATS.xhttp = 0;
+        STATS.directOk = 0;
+        STATS.fallbackOk = 0;
+        STATS.failed = 0;
+        return Response.json({ ok: true });
+      }
+
+      // ۶. API ذخیره تنظیمات در KV
+      if (url.pathname === '/api/config' && request.method === 'POST') {
+        if (!isAuthorized(request, config)) {
+          return Response.json({ ok: false, message: 'عدم دسترسی' }, { status: 401 });
+        }
+        if (!env.KV) {
+          return Response.json({
+            ok: false,
+            message: 'KV به این Worker متصل نیست! برای ذخیره تغییرات، یک KV Namespace با نام KV متصل کنید.',
+          }, { status: 400 });
+        }
+        const body = await request.json();
+        if (body.UUID && !isValidUUID(body.UUID.trim())) {
+          return Response.json({ ok: false, message: 'فرمت UUID معتبر نیست' }, { status: 400 });
+        }
+        const updated = {
+          UUID: (body.UUID || config.UUID).trim(),
+          TROJAN_PASS: (body.TROJAN_PASS || config.TROJAN_PASS).trim(),
+          ADMIN_PASS: (body.ADMIN_PASS || config.ADMIN_PASS).trim(),
+          PROXY_IPS: (body.PROXY_IPS || config.PROXY_IPS).trim(),
+          CLEAN_IPS: (body.CLEAN_IPS || config.CLEAN_IPS).trim(),
+          WS_PATH: (body.WS_PATH || config.WS_PATH).trim(),
+          ALPN: (body.ALPN || config.ALPN).trim(),
+          FP: (body.FP || config.FP).trim(),
+          SUB_NAME: (body.SUB_NAME || config.SUB_NAME).trim(),
+          ENABLE_PADDING: true,
+        };
+        await env.KV.put(CONFIG_KEY, JSON.stringify(updated));
+        return Response.json({ ok: true, message: 'تنظیمات با موفقیت در KV ذخیره شد!' });
+      }
+
+      // ۷. لینک اشتراک (Base64 یا Raw)
+      if (url.pathname === '/sub') {
+        const token = url.searchParams.get('token');
+        if (token !== config.UUID && token !== config.TROJAN_PASS) {
+          return new Response('Unauthorized', { status: 403 });
+        }
+        const links = buildSubscriptionLinks(host, config).join('\n');
+        const format = url.searchParams.get('format');
+        if (format === 'raw') {
+          return new Response(links, {
+            headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+          });
+        }
+        const b64 = btoa(unescape(encodeURIComponent(links)));
+        return new Response(b64, {
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+
+      // ۸. صفحه استتار پیش‌فرض
+      return new Response(renderCamouflagePage(), {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    } catch (_) {
+      return new Response(renderCamouflagePage(), {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+  },
+};
+
+""".trimIndent()
+
 }

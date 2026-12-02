@@ -373,6 +373,14 @@ object VlessProcessManager {
     @Volatile private var lastPool: List<Pair<ServerEndpointEntity, String>> = emptyList()
     @Volatile private var lastMux: Boolean = false
     @Volatile private var lastFakeDns: Boolean = false
+    @Volatile private var lastFragPackets: String = "auto"
+    @Volatile private var lastFragLength: String = "10-20"
+    @Volatile private var lastFragInterval: String = "5-15"
+    @Volatile private var lastFragMaxSplit: String = "20"
+    @Volatile private var lastMuxConc: Int = 8
+    @Volatile private var lastMuxXudp: Int = 16
+    @Volatile private var lastMuxUdp443: String = "reject"
+    @Volatile private var lastXrayLogLevel: String = "info"
 
     fun start(
         context: Context,
@@ -387,12 +395,13 @@ object VlessProcessManager {
         enableMux: Boolean = false,
         enableFakeDns: Boolean = false,
         fragmentPackets: String = "auto",
-        fragmentLength: String = "50-100",
-        fragmentInterval: String = "10-20",
-        fragmentMaxSplit: String = "10",
+        fragmentLength: String = "10-20",
+        fragmentInterval: String = "5-15",
+        fragmentMaxSplit: String = "20",
         muxConcurrency: Int = 8,
         muxXudpConcurrency: Int = 16,
-        muxProxyUdp443: String = "reject"
+        muxProxyUdp443: String = "reject",
+        xrayLogLevel: String = "info"
     ): Boolean {
         stop()
         if (!isRestart) synchronized(restartTs) { restartTs.clear() }
@@ -431,6 +440,7 @@ object VlessProcessManager {
                 if (muxProxyUdp443.isNotBlank()) { extraArgs.add("-mux-udp443"); extraArgs.add(muxProxyUdp443.trim()) }
             }
             if (enableFakeDns) extraArgs.add("-fakedns")
+            if (xrayLogLevel.isNotBlank()) { extraArgs.add("-xray-log"); extraArgs.add(xrayLogLevel.trim()) }
             if (pool.size >= 2) {
                 val arr = JSONArray()
                 for ((ep, cIp) in pool) {
@@ -461,6 +471,14 @@ object VlessProcessManager {
             lastPool = pool
             lastMux = enableMux
             lastFakeDns = enableFakeDns
+            lastFragPackets = fragmentPackets
+            lastFragLength = fragmentLength
+            lastFragInterval = fragmentInterval
+            lastFragMaxSplit = fragmentMaxSplit
+            lastMuxConc = muxConcurrency
+            lastMuxXudp = muxXudpConcurrency
+            lastMuxUdp443 = muxProxyUdp443
+            lastXrayLogLevel = xrayLogLevel
             val shownAddr = cleanIpOverride.ifBlank { "${link.host}:${link.port}" }
             TunnelLogger.i(
                 LogCategory.VPN, "VLESS-START",
@@ -472,7 +490,20 @@ object VlessProcessManager {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { br ->
                         var line: String?
                         while (br.readLine().also { line = it } != null && running.get()) {
-                            TunnelLogger.d(LogCategory.VPN, "VLESS", line.orEmpty())
+                            val msg = line.orEmpty().trim()
+                            if (msg.isEmpty()) continue
+                            val lower = msg.lowercase()
+                            when {
+                                lower.contains("failed") || lower.contains("error") || lower.contains("rejected") ||
+                                    lower.contains("eof") || lower.contains("timeout") || lower.contains("connection reset") ->
+                                    TunnelLogger.e(LogCategory.VPN, "XRAY", msg)
+                                lower.contains("warn") || lower.contains("retry") ->
+                                    TunnelLogger.w(LogCategory.VPN, "XRAY", msg)
+                                lower.contains("ready:") || lower.contains("accepted") || lower.contains("detour") ->
+                                    TunnelLogger.i(LogCategory.VPN, "XRAY", msg)
+                                else ->
+                                    TunnelLogger.d(LogCategory.VPN, "XRAY", msg)
+                            }
                         }
                     }
                 }
@@ -491,7 +522,14 @@ object VlessProcessManager {
                         TunnelLogger.w(LogCategory.VPN, "VLESS-RESTART", "هسته VLESS متوقف شد؛ راه‌اندازی دوباره")
                         scope.launch {
                             kotlinx.coroutines.delay(1_000)
-                            if (wanted) start(context, ep, lastCleanIp, lastFragment, lastTransport, lastProxyIp, isRestart = true, pool = lastPool, enableMux = lastMux, enableFakeDns = lastFakeDns)
+                            if (wanted) start(
+                                context, ep, lastCleanIp, lastFragment, lastTransport, lastProxyIp,
+                                isRestart = true, pool = lastPool, enableMux = lastMux, enableFakeDns = lastFakeDns,
+                                fragmentPackets = lastFragPackets, fragmentLength = lastFragLength,
+                                fragmentInterval = lastFragInterval, fragmentMaxSplit = lastFragMaxSplit,
+                                muxConcurrency = lastMuxConc, muxXudpConcurrency = lastMuxXudp,
+                                muxProxyUdp443 = lastMuxUdp443, xrayLogLevel = lastXrayLogLevel
+                            )
                         }
                     } else {
                         wanted = false
@@ -512,7 +550,14 @@ object VlessProcessManager {
         val ctx = context ?: appContext ?: return false
         val ep = lastEndpoint ?: return false
         if (!wanted && !isRunning()) return false
-        return start(ctx, ep, newCleanIp, lastFragment, lastTransport, lastProxyIp, isRestart = false)
+        return start(
+            ctx, ep, newCleanIp, lastFragment, lastTransport, lastProxyIp,
+            isRestart = false, pool = lastPool, enableMux = lastMux, enableFakeDns = lastFakeDns,
+            fragmentPackets = lastFragPackets, fragmentLength = lastFragLength,
+            fragmentInterval = lastFragInterval, fragmentMaxSplit = lastFragMaxSplit,
+            muxConcurrency = lastMuxConc, muxXudpConcurrency = lastMuxXudp,
+            muxProxyUdp443 = lastMuxUdp443, xrayLogLevel = lastXrayLogLevel
+        )
     }
 
     /** Give the core up to ~2 s to open its SOCKS port so the first connections don't race it. */

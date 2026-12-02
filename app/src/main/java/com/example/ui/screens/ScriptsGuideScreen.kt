@@ -86,6 +86,7 @@ fun ScriptsGuideScreen(
     onSaveCfToken: (String) -> Unit = {},
     onDeleteCfToken: (String) -> Unit = {},
     onDeployCloudflareWorker: (apiToken: String, scriptName: String, isTgx: Boolean) -> Unit = { _, _, _ -> },
+    onDeployAntiDpiWorker: (apiToken: String, scriptName: String, customDomain: String) -> Unit = { _, _, _ -> },
     darkTheme: Boolean = true,
     onToggleDarkTheme: () -> Unit = {},
     cleanIps: List<com.example.data.local.CleanIpEntity> = emptyList(),
@@ -1091,6 +1092,23 @@ fun ScriptsGuideScreen(
                                             else if (selectedScriptType == 2) "آپلود خودکار ورکر TGX"
                                             else "آپلود خودکار ورکر کلودفلر (CF-WS)"
                                         )
+                                    }
+                                    var cfCustomDomain by remember { mutableStateOf("") }
+                                    OutlinedTextField(
+                                        value = cfCustomDomain,
+                                        onValueChange = { cfCustomDomain = it },
+                                        label = { Text("دامین یا ساب‌دامین اختصاصی (اختیاری - مثل edge.domain.com)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDeployAntiDpiWorker(cfApiToken, cfWorkerName, cfCustomDomain)
+                                        },
+                                        enabled = !cfDeployState.isDeploying && cfApiToken.isNotBlank(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("آپلود خودکار ورکر ضد DPI (Trojan/VLESS + لاگ)", style = MaterialTheme.typography.labelMedium)
                                     }
                                     if (cfDeployState.statusText.isNotBlank()) {
                                         Text(
