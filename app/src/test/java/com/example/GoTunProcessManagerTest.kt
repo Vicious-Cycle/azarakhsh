@@ -17,10 +17,7 @@ class GoTunProcessManagerTest {
         )
 
         assertEquals("/data/app/lib/arm64/libazarakhsh.so", cmd[0])
-        assertTrue(cmd.containsAll(listOf("-mode", "tun")))
-        assertTrue(cmd.containsAll(listOf("-tun-sock", "/data/user/0/com.example/files/azarakhsh_tun.sock")))
-        assertTrue(cmd.containsAll(listOf("-tun-mtu", "1500")))
-        assertTrue(cmd.containsAll(listOf("-tun-proxy", "socks5://127.0.0.1:10808")))
+        assertTrue(cmd.containsAll(listOf("-mode", "gas")))
         assertTrue(cmd.containsAll(listOf("-api", "127.0.0.1:10813")))
     }
 

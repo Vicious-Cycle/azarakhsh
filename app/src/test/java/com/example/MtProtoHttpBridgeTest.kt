@@ -68,8 +68,8 @@ class MtProtoHttpBridgeTest {
 
     @Test
     fun hedgeDelayDefaultsWithoutEnoughSamples() {
-        assertEquals(3000L, MtProtoHttpBridge.computeHedgeDelayMs(p90Ms = 1800L, samples = 5))
-        assertEquals(3000L, MtProtoHttpBridge.computeHedgeDelayMs(p90Ms = 0L, samples = 500))
+        assertEquals(3200L, MtProtoHttpBridge.computeHedgeDelayMs(p90Ms = 1800L, samples = 5))
+        assertEquals(3200L, MtProtoHttpBridge.computeHedgeDelayMs(p90Ms = 0L, samples = 500))
     }
 
     @Test

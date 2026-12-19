@@ -61,7 +61,9 @@ object TgxBridge {
     fun isTelegramHost(host: String): Boolean {
         val h = host.trim().lowercase()
         if (h.endsWith(".telegram.org") || h == "telegram.org" || h.endsWith(".t.me")) return true
-        if (h.startsWith("149.154.") || h.startsWith("91.108.") || h.startsWith("95.161.") || h.startsWith("185.76.151.")) return true
+        if (h.startsWith("149.154.") || h.startsWith("91.108.") || h.startsWith("95.161.") ||
+            h.startsWith("91.105.192.") || h.startsWith("185.76.151.")) return true
+        if (h.startsWith("2001:b28:f23") || h.startsWith("2001:67c:4e8:")) return true
         return false
     }
 
