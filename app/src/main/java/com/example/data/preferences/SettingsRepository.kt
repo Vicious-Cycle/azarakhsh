@@ -360,8 +360,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PER_APP_BYPASS] = updated.perAppBypassMode
             prefs[Keys.PER_APP_PACKAGES] = updated.perAppPackages
             prefs[Keys.DARK_THEME] = updated.darkTheme
+            cacheDarkTheme(updated.darkTheme)
         }
-        cacheDarkTheme(updated.darkTheme)
     }
 
     suspend fun saveGeneratedSecret(secret: String) {
