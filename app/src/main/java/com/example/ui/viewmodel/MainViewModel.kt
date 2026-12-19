@@ -65,7 +65,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val mitmCa by lazy { container.mitmCa } // key generation happens off the main thread
 
     val settings: StateFlow<BypassSettings> = settingsRepo.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BypassSettings())
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            BypassSettings(darkTheme = settingsRepo.readDarkThemeCached())
+        )
 
     val generatedSecret: StateFlow<String> = settingsRepo.generatedSecretFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "st_key_9f4a2c8e1d7b6035a4f9e2c1")
@@ -213,7 +217,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val intent = Intent(ctx, ScriptVpnService::class.java).apply {
             action = ScriptVpnService.ACTION_DISCONNECT
         }
-        ctx.startService(intent)
+        val sent = runCatching {
+            ctx.startService(intent)
+            true
+        }.getOrDefault(false)
+        if (!sent) {
+            // Service may already be stopped/killed or restricted from startService: reset UI & stop native cores directly.
+            engine.cancelAllInFlight()
+            engine.stopTelemetrySession()
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { com.example.network.HevTunManager.stop() }
+                runCatching { com.example.network.DnsttProcessManager.stop() }
+                runCatching { com.example.network.VlessUdpRelay.closeAll() }
+                runCatching { com.example.network.VlessProcessManager.stop() }
+                runCatching { com.example.network.WgProcessManager.stop() }
+                runCatching { com.example.network.AzarakhshProcessManager.stop() }
+                runCatching { com.example.network.GoTunProcessManager.stop() }
+            }
+        }
     }
 
     private fun startAdaptiveProbeLoop() {

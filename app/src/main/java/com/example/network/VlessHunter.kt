@@ -164,9 +164,9 @@ object VlessHunter {
         items: List<Pair<Long, Pair<String, String>>>,
         enableFragment: Boolean = true,
         fragmentPackets: String = "auto",
-        fragmentLength: String = "10-20",
-        fragmentInterval: String = "5-15",
-        fragmentMaxSplit: String = "20",
+        fragmentLength: String = "50-100",
+        fragmentInterval: String = "10-20",
+        fragmentMaxSplit: String = "10",
         onResult: suspend (id: Long, ms: Int) -> Unit
     ) = withContext(Dispatchers.IO) {
         if (items.isEmpty()) return@withContext

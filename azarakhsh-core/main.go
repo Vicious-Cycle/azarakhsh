@@ -116,10 +116,10 @@ func main() {
 	xrayMuxUdp443 := flag.String("mux-udp443", "reject", "vless mode: Mux xudpProxyUDP443 (reject/allow/skip)")
 	xrayFakeDns := flag.Bool("fakedns", false, "vless mode: enable Xray FakeDNS")
 	fragPackets := flag.String("frag-packets", "auto", "vless mode: finalmask fragment packets (auto/tlshello/1-3)")
-	fragLength := flag.String("frag-length", "10-20", "vless mode: finalmask fragment length")
-	fragInterval := flag.String("frag-interval", "5-15", "vless mode: finalmask fragment delay interval")
-	fragMaxSplit := flag.String("frag-maxsplit", "20", "vless mode: finalmask fragment maxSplit")
-	xrayLogLevel := flag.String("xray-log", "info", "vless mode: xray loglevel (debug/info/warning/error/none)")
+	fragLength := flag.String("frag-length", "50-100", "vless mode: finalmask fragment length")
+	fragInterval := flag.String("frag-interval", "10-20", "vless mode: finalmask fragment delay interval")
+	fragMaxSplit := flag.String("frag-maxsplit", "10", "vless mode: finalmask fragment maxSplit")
+	xrayLogLevel := flag.String("xray-log", "warning", "vless mode: xray loglevel (debug/info/warning/error/none)")
 	pingURL := flag.String("ping-url", "https://www.gstatic.com/generate_204", "vless-ping mode: HTTP 204 test URL")
 	wgConf := flag.String("wg-conf", "", "wg mode: path to WireGuard .conf file")
 	wgRoam := flag.Duration("wg-roam", 0, "wg mode: UDP source port roaming interval (e.g. 9s)")
@@ -151,8 +151,8 @@ func main() {
 	secret := flag.String("secret", "", "server pre-shared secret")
 	certFile := flag.String("cert", "", "TLS cert path (optional)")
 	keyFile := flag.String("key", "", "TLS key path (optional)")
-	gcPercent := flag.Int("gc-percent", 100, "GC target percent (lower = less RAM on Android); ignored if GOGC is set; <=0 keeps the Go default")
-	memLimitMB := flag.Int("mem-limit-mb", 128, "soft heap limit in MiB so the GC works harder before Android kills VpnService; ignored if GOMEMLIMIT is set; 0 disables")
+	gcPercent := flag.Int("gc-percent", 50, "GC target percent (lower = less RAM on Android); ignored if GOGC is set; <=0 keeps the Go default")
+	memLimitMB := flag.Int("mem-limit-mb", 64, "soft heap limit in MiB so the GC works harder before Android kills VpnService; ignored if GOMEMLIMIT is set; 0 disables")
 	allowPrivate := flag.Bool("allow-private", false, "server: allow tunnelling to private/loopback addresses (default blocked)")
 	flag.Parse()
 
@@ -286,6 +286,7 @@ func main() {
 		if os.Getenv("GOGC") == "" && *gcPercent == 100 {
 			debug.SetGCPercent(60)
 		}
+		vless.InstallAndroidResolver()
 		effectiveSocks := *socksAddr
 		if effectiveSocks == "" {
 			a, err := freeLoopbackAddr()

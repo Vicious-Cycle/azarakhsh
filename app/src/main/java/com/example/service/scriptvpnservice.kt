@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import com.example.core.logging.TunnelStats
 
 class ScriptVpnService : VpnService() {
@@ -45,7 +46,9 @@ class ScriptVpnService : VpnService() {
     private var latencyJob: Job? = null
     private var settingsJob: Job? = null
     private var startJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private val running = AtomicBoolean(false)
+    private val sessionEpoch = AtomicLong(0L)
     private var socksServer: LocalSocks5Server? = null
     @Volatile private var latestSettings = com.example.data.model.BypassSettings()
 
@@ -63,8 +66,56 @@ class ScriptVpnService : VpnService() {
 
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("در حال برقراری تونل امن..."))
+        acquireWakeLock()
         startTunnel()
         return START_STICKY
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val current = wakeLock
+            if (current != null && current.isHeld) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "azarakhsh:vpn_keepalive").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            val current = wakeLock
+            wakeLock = null
+            if (current != null && current.isHeld) {
+                current.release()
+            }
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep the VPN tunnel alive when the user swipes the app away from Recents.
+        if (running.get()) {
+            acquireWakeLock()
+            runCatching {
+                startForeground(NOTIFICATION_ID, buildNotification("تونل در پس‌زمینه فعال است"))
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onRevoke() {
+        TunnelLogger.w(LogCategory.VPN, "VPN-REVOKE", "مجوز VPN توسط سیستم لغو شد؛ سرویس متوقف می‌شود")
+        stopTunnel()
+        super.onRevoke()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
+            runCatching { BypassOkHttpFactory.trimIdleConnections() }
+        }
     }
 
     private fun startTunnel() {
@@ -80,11 +131,13 @@ class ScriptVpnService : VpnService() {
         com.example.network.MtProtoHttpBridge.initPersistence(applicationContext)
         com.example.network.CleanIpScanner.initPersistence(applicationContext)
         com.example.core.net.ConnectionLadder.reset()
+        val myEpoch = sessionEpoch.incrementAndGet()
         running.set(true)
         engine.setConnectionState(TunnelConnectionState.CONNECTING)
 
         startJob = serviceScope.launch {
             val settings = container.settingsRepository.settingsFlow.first()
+            if (!isActive || !running.get() || sessionEpoch.get() != myEpoch) return@launch
             latestSettings = settings
             settingsJob?.cancel()
             settingsJob = serviceScope.launch {
@@ -175,7 +228,7 @@ class ScriptVpnService : VpnService() {
                                 .map { it to cleanIpFor(it) }
                         } else emptyList()
                         val effectiveCleanIp = cleanIpFor(vlessActive)
-                        com.example.network.VlessProcessManager.start(
+                        val vlessStarted = com.example.network.VlessProcessManager.start(
                             context = applicationContext,
                             endpoint = vlessActive,
                             cleanIpOverride = effectiveCleanIp,
@@ -193,6 +246,15 @@ class ScriptVpnService : VpnService() {
                             muxXudpConcurrency = settings.xrayMuxXudpConcurrency,
                             muxProxyUdp443 = settings.xrayMuxProxyUdp443
                         )
+                        if (!vlessStarted) {
+                            TunnelLogger.e(LogCategory.VPN, "VLESS-FAIL", "راه‌اندازی هسته Xray/VLESS ناموفق بود")
+                            engine.setConnectionState(TunnelConnectionState.ERROR, "راه‌اندازی هسته Xray ناموفق بود")
+                            running.set(false)
+                            cleanupTunnelResources()
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                            return@launch
+                        }
                     }
                     wgActive != null -> com.example.network.WgProcessManager.start(
                         applicationContext,
@@ -284,6 +346,10 @@ class ScriptVpnService : VpnService() {
                 }
             }
 
+            if (!isActive || !running.get() || sessionEpoch.get() != myEpoch) {
+                cleanupTunnelResources()
+                return@launch
+            }
             engine.startTelemetrySession(TunnelConnectionState.CONNECTED)
             startNotificationUpdater()
             startHealthMonitor()
@@ -872,22 +938,26 @@ class ScriptVpnService : VpnService() {
         notificationJob?.cancel()
         notificationJob = serviceScope.launch {
             var lastNotifyMs = 0L
+            var lastText = ""
             engine.telemetry.collect { t ->
                 // Rebuilding + posting the notification every second keeps the CPU/radio awake.
                 val nowMs = System.currentTimeMillis()
                 if (nowMs - lastNotifyMs < 5_000L) return@collect
-                lastNotifyMs = nowMs
                 val text = "پایداری ${t.stabilityScore.toInt()}% • ↓ ${"%.1f".format(t.downloadKbps)} KB/s • ↑ ${"%.1f".format(t.uploadKbps)} KB/s"
+                if (text == lastText) return@collect
+                lastNotifyMs = nowMs
+                lastText = text
                 nm.notify(NOTIFICATION_ID, buildNotification(text))
             }
         }
     }
 
     private fun stopTunnel() {
+        val stopEpoch = sessionEpoch.incrementAndGet()
         runCatching { AppContainer.get(applicationContext).lonaAiEngine.onTunnelStopped() }
-        // onStartCommand(DISCONNECT) and onDestroy() both call this: only run it once per session
-        // (the old build logged "session stopped" twice and saved two reports).
-        if (!running.compareAndSet(true, false)) return
+        val container = AppContainer.get(applicationContext)
+        val engine = container.tunnelEngine
+
         healthJob?.cancel()
         healthJob = null
         latencyJob?.cancel()
@@ -898,45 +968,68 @@ class ScriptVpnService : VpnService() {
         com.example.core.net.ConnectionLadder.reset()
         settingsJob?.cancel()
         settingsJob = null
-        stopNetworkMonitor()
-        val container = AppContainer.get(applicationContext)
-        val engine = container.tunnelEngine
-        val t = engine.telemetry.value
-
-        if (sessionStartMs > 0L) {
-            val started = sessionStartMs
-            sessionStartMs = 0L
-            serviceScope.launch {
-                val settings = container.settingsRepository.settingsFlow.first()
-            latestSettings = settings
-                val isOnline = container.networkSyncManager.syncStatus.value.isOnline
-                val savedBytes = (t.rawBytesProcessed - t.compressedBytesSent).coerceAtLeast(0L)
-                container.tunnelRepository.recordConnectionReport(
-                    ConnectionReportEntity(
-                        startedAtMs = started,
-                        endedAtMs = System.currentTimeMillis(),
-                        protocolName = settings.protocol.titleFa,
-                        endpointSummary = t.activeEndpointLabel,
-                        avgLatencyMs = t.currentLatencyMs,
-                        jitterMs = t.jitterMs,
-                        stabilityScore = t.stabilityScore,
-                        packetLossPercent = t.packetLossPercent,
-                        downloadBytes = t.totalDownloadBytes,
-                        uploadBytes = t.totalUploadBytes,
-                        compressionSavedBytes = savedBytes,
-                        notes = "تعداد سرورهای موازی: ${t.activeEndpointCount}"
-                    ),
-                    isOnline = isOnline
-                )
-            }
-        }
-
         startJob?.cancel()
         startJob = null
-        cleanupTunnelResources()
+        notificationJob?.cancel()
+        notificationJob = null
+        stopNetworkMonitor()
+
+        // Always reset UI state & stop foreground immediately even if `running` was already false,
+        // so the Connect/Disconnect button can never get stuck on CONNECTED/CONNECTING.
+        if (!running.compareAndSet(true, false)) {
+            engine.cancelAllInFlight()
+            engine.stopTelemetrySession()
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        val t = engine.telemetry.value
+        val started = sessionStartMs
+        sessionStartMs = 0L
+
+        // Update UI state immediately before potentially blocking native/process cleanup.
+        engine.cancelAllInFlight()
         engine.stopTelemetrySession()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+
+        // Run native/process teardown off the main thread to avoid UI freezes/ANR.
+        val cleanupThread = Thread({
+            if (started > 0L) {
+                runCatching {
+                    kotlinx.coroutines.runBlocking {
+                        val settings = container.settingsRepository.settingsFlow.first()
+                        latestSettings = settings
+                        val isOnline = container.networkSyncManager.syncStatus.value.isOnline
+                        val savedBytes = (t.rawBytesProcessed - t.compressedBytesSent).coerceAtLeast(0L)
+                        container.tunnelRepository.recordConnectionReport(
+                            ConnectionReportEntity(
+                                startedAtMs = started,
+                                endedAtMs = System.currentTimeMillis(),
+                                protocolName = settings.protocol.titleFa,
+                                endpointSummary = t.activeEndpointLabel,
+                                avgLatencyMs = t.currentLatencyMs,
+                                jitterMs = t.jitterMs,
+                                stabilityScore = t.stabilityScore,
+                                packetLossPercent = t.packetLossPercent,
+                                downloadBytes = t.totalDownloadBytes,
+                                uploadBytes = t.totalUploadBytes,
+                                compressionSavedBytes = savedBytes,
+                                notes = "تعداد سرورهای موازی: ${t.activeEndpointCount}"
+                            ),
+                            isOnline = isOnline
+                        )
+                    }
+                }
+            }
+            if (sessionEpoch.get() == stopEpoch) {
+                runCatching { cleanupTunnelResources() }
+                runCatching { stopSelf() }
+            }
+        }, "vpn-stop-cleanup")
+        cleanupThread.isDaemon = true
+        cleanupThread.start()
     }
 
     private fun cleanupTunnelResources() {
@@ -958,6 +1051,7 @@ class ScriptVpnService : VpnService() {
         BypassOkHttpFactory.datagramProtector = null
         runCatching { tunInterface?.close() }
         tunInterface = null
+        releaseWakeLock()
     }
 
     override fun onDestroy() {
@@ -1006,6 +1100,11 @@ class ScriptVpnService : VpnService() {
             .setContentTitle(getString(R.string.vpn_notification_title))
             .setContentText(contentText)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
             .addAction(0, getString(R.string.vpn_action_disconnect), disconnectIntent)
             .addAction(0, getString(R.string.vpn_action_mark), markIntent)

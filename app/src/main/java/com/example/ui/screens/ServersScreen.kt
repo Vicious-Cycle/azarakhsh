@@ -39,6 +39,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -637,7 +639,26 @@ private fun ServersPoolContent(
                                 categoryFilter = null
                                 selectedSubscriptionId = null
                             },
-                            label = { Text("همه (${servers.size})", style = MaterialTheme.typography.labelSmall) }
+                            shape = RoundedCornerShape(10.dp),
+                            colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                            ),
+                            border = androidx.compose.material3.FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = categoryFilter == null && selectedSubscriptionId == null,
+                                borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                selectedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                            ),
+                            label = {
+                                Text(
+                                    "همه (${servers.size})",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (categoryFilter == null && selectedSubscriptionId == null) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                )
+                            }
                         )
                         subscriptions.forEach { sub ->
                             val subCnt = servers.count { it.subscriptionId == sub.id }
@@ -649,22 +670,26 @@ private fun ServersPoolContent(
                                     categoryFilter = null
                                     selectedSubscriptionId = if (subSelected) null else sub.id
                                 },
+                                shape = RoundedCornerShape(10.dp),
                                 colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = subAccent.copy(alpha = 0.18f),
+                                    containerColor = MaterialTheme.colorScheme.surface,
+                                    selectedContainerColor = subAccent.copy(alpha = 0.16f),
                                     selectedLabelColor = subAccent,
                                     selectedLeadingIconColor = subAccent
                                 ),
                                 border = androidx.compose.material3.FilterChipDefaults.filterChipBorder(
                                     enabled = true,
                                     selected = subSelected,
-                                    borderColor = subAccent.copy(alpha = 0.35f),
-                                    selectedBorderColor = subAccent.copy(alpha = 0.8f)
+                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                    selectedBorderColor = subAccent.copy(alpha = 0.65f)
                                 ),
                                 label = {
                                     Text(
                                         "${sub.name} ($subCnt)",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = if (subSelected) subAccent else MaterialTheme.colorScheme.onSurface
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (subSelected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (subSelected) subAccent else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             )
@@ -673,28 +698,33 @@ private fun ServersPoolContent(
                             val cnt = servers.count { it.endpointType == cat }
                             if (cnt > 0 || categoryFilter == cat) {
                                 val chipAccent = endpointAccentColor(cat)
+                                val isSelected = categoryFilter == cat && selectedSubscriptionId == null
                                 FilterChip(
-                                    selected = categoryFilter == cat && selectedSubscriptionId == null,
+                                    selected = isSelected,
                                     onClick = {
                                         selectedSubscriptionId = null
                                         categoryFilter = if (categoryFilter == cat) null else cat
                                     },
+                                    shape = RoundedCornerShape(10.dp),
                                     colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = chipAccent.copy(alpha = 0.18f),
+                                        containerColor = MaterialTheme.colorScheme.surface,
+                                        selectedContainerColor = chipAccent.copy(alpha = 0.16f),
                                         selectedLabelColor = chipAccent,
                                         selectedLeadingIconColor = chipAccent
                                     ),
                                     border = androidx.compose.material3.FilterChipDefaults.filterChipBorder(
                                         enabled = true,
-                                        selected = categoryFilter == cat,
-                                        borderColor = chipAccent.copy(alpha = 0.35f),
-                                        selectedBorderColor = chipAccent.copy(alpha = 0.8f)
+                                        selected = isSelected,
+                                        borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                        selectedBorderColor = chipAccent.copy(alpha = 0.65f)
                                     ),
                                     label = {
                                         Text(
                                             "${cat.badge} ($cnt)",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = if (categoryFilter == cat) chipAccent else MaterialTheme.colorScheme.onSurface
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            color = if (isSelected) chipAccent else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 )
@@ -935,11 +965,11 @@ private fun V2RayStyleServerCard(
             }
             .clickable { onToggleParallel() },
         shadowElevation = if (isDragging) 8.dp else 0.dp,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = if (server.isParallelActive) badgeColor.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
-            width = if (server.isParallelActive) 1.2.dp else 0.6.dp,
-            color = if (server.isParallelActive) badgeColor.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant
+            width = if (server.isParallelActive) 1.dp else 0.6.dp,
+            color = if (server.isParallelActive) badgeColor.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant
         )
     ) {
         Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
@@ -1026,46 +1056,66 @@ private fun V2RayStyleServerCard(
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onTogglePin, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                AppIcons.PushPin,
-                                contentDescription = "پین",
-                                tint = if (isPinned) AzarakhshSuccess else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                                modifier = Modifier.size(18.dp)
-                            )
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        var menuExpanded by remember { mutableStateOf(false) }
+                        if (isPinned) {
+                            IconButton(onClick = onTogglePin, modifier = Modifier.size(28.dp)) {
+                                Icon(
+                                    AppIcons.PushPin,
+                                    contentDescription = "پین",
+                                    tint = AzarakhshSuccess,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
                         }
-                        IconButton(onClick = onPing, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                AppIcons.Speed,
-                                contentDescription = "تست پینگ",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                AppIcons.Edit,
-                                contentDescription = "ویرایش",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(onClick = onShare, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                AppIcons.Share,
-                                contentDescription = "کپی",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                AppIcons.Delete,
-                                contentDescription = "حذف",
-                                tint = RoseError,
-                                modifier = Modifier.size(18.dp)
-                            )
+                        Box {
+                            val dotColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(28.dp)) {
+                                androidx.compose.foundation.Canvas(modifier = Modifier.size(16.dp)) {
+                                    val r = 1.6.dp.toPx()
+                                    val cx = size.width / 2f
+                                    drawCircle(dotColor, radius = r, center = androidx.compose.ui.geometry.Offset(cx, size.height * 0.22f))
+                                    drawCircle(dotColor, radius = r, center = androidx.compose.ui.geometry.Offset(cx, size.height * 0.50f))
+                                    drawCircle(dotColor, radius = r, center = androidx.compose.ui.geometry.Offset(cx, size.height * 0.78f))
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("تست پینگ") },
+                                    leadingIcon = { Icon(AppIcons.Speed, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                    onClick = { menuExpanded = false; onPing() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (isPinned) "برداشتن پین" else "پین کردن") },
+                                    leadingIcon = {
+                                        Icon(
+                                            AppIcons.PushPin,
+                                            contentDescription = null,
+                                            tint = if (isPinned) AzarakhshSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = { menuExpanded = false; onTogglePin() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("ویرایش") },
+                                    leadingIcon = { Icon(AppIcons.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                    onClick = { menuExpanded = false; onEdit() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("کپی لینک") },
+                                    leadingIcon = { Icon(AppIcons.Share, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                    onClick = { menuExpanded = false; onShare() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("حذف", color = RoseError) },
+                                    leadingIcon = { Icon(AppIcons.Delete, contentDescription = null, tint = RoseError, modifier = Modifier.size(18.dp)) },
+                                    onClick = { menuExpanded = false; onDelete() }
+                                )
+                            }
                         }
                     }
                 }

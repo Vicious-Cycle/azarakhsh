@@ -63,6 +63,7 @@ object BypassOkHttpFactory {
         }.distinct()
         for (ip in candidates) {
             val addr = runCatching { InetAddress.getByName(ip) }.getOrNull() ?: continue
+            if (loggedDnsBindings.size > 256) loggedDnsBindings.clear()
             if (loggedDnsBindings.add("$hostname->$ip")) {
                 TunnelLogger.i(
                     LogCategory.TLS_IP,
@@ -95,6 +96,12 @@ object BypassOkHttpFactory {
         val clients = clientCache.values.toList()
         clientCache.clear()
         clients.forEach { c -> runCatching { c.connectionPool.evictAll() } }
+    }
+
+    /** Release idle pooled sockets when the OS reports low memory / backgrounding. */
+    fun trimIdleConnections() {
+        clientCache.values.forEach { c -> runCatching { c.connectionPool.evictAll() } }
+        if (loggedDnsBindings.size > 128) loggedDnsBindings.clear()
     }
 
     /** IPv4 first: many cellular networks resolve AAAA for Google but have no IPv6 route (362 failed connects in one log). */
@@ -150,7 +157,11 @@ object BypassOkHttpFactory {
             System.identityHashCode(socketProtector), dpiMode
         )
         clientCache[key]?.let { return it }
-        if (clientCache.size >= 16) clientCache.clear()
+        if (clientCache.size >= 6) {
+            val evicted = clientCache.values.toList()
+            clientCache.clear()
+            evicted.forEach { c -> runCatching { c.connectionPool.evictAll() } }
+        }
         return clientCache.getOrPut(key) {
             buildClient(settings, overrideCleanIp, connectTimeoutMs, readTimeoutMs, disableCleanIp, dpiMode)
         }
@@ -172,7 +183,7 @@ object BypassOkHttpFactory {
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
-            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
             .cookieJar(sharedCookieJar)
             .addInterceptor(browserHeaderInterceptor())
 
@@ -226,6 +237,7 @@ object BypassOkHttpFactory {
                 } else if (cleanIp.isNotBlank() && cleanIp !in badCleanIps) {
                     val parsed = runCatching { InetAddress.getByName(cleanIp) }.getOrNull()
                     if (parsed != null) {
+                        if (loggedDnsBindings.size > 256) loggedDnsBindings.clear()
                         if (loggedDnsBindings.add("$hostname->$cleanIp")) {
                             TunnelLogger.i(
                                 LogCategory.TLS_IP,

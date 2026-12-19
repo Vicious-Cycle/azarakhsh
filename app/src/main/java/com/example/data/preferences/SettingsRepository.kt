@@ -21,6 +21,27 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 class SettingsRepository(private val context: Context) {
 
+    private val themePrefs by lazy {
+        context.getSharedPreferences(THEME_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    fun readDarkThemeCached(): Boolean = themePrefs.getBoolean(THEME_PREF_KEY, true)
+
+    private fun cacheDarkTheme(dark: Boolean) {
+        if (themePrefs.getBoolean(THEME_PREF_KEY, true) != dark || !themePrefs.contains(THEME_PREF_KEY)) {
+            themePrefs.edit().putBoolean(THEME_PREF_KEY, dark).apply()
+        }
+    }
+
+    companion object {
+        const val THEME_PREFS_NAME = "theme_prefs"
+        const val THEME_PREF_KEY = "dark_theme"
+
+        fun readDarkThemeCached(context: Context): Boolean =
+            context.getSharedPreferences(THEME_PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(THEME_PREF_KEY, true)
+    }
+
     private object Keys {
         val PROTOCOL = stringPreferencesKey("protocol")
         val LOAD_BALANCE = stringPreferencesKey("load_balance")
@@ -120,9 +141,9 @@ class SettingsRepository(private val context: Context) {
             subUpdateIntervalHours = (prefs[Keys.SUB_INTERVAL_HOURS] ?: 6).coerceIn(1, 168),
             subUpdateOnStart = prefs[Keys.SUB_UPDATE_ON_START] ?: false,
             fragmentPackets = prefs[Keys.FRAG_PACKETS] ?: "auto",
-            fragmentLength = prefs[Keys.FRAG_LENGTH] ?: "10-20",
-            fragmentInterval = prefs[Keys.FRAG_INTERVAL] ?: "5-15",
-            fragmentMaxSplit = prefs[Keys.FRAG_MAXSPLIT] ?: "20",
+            fragmentLength = prefs[Keys.FRAG_LENGTH] ?: "50-100",
+            fragmentInterval = prefs[Keys.FRAG_INTERVAL] ?: "10-20",
+            fragmentMaxSplit = prefs[Keys.FRAG_MAXSPLIT] ?: "10",
             xrayMuxConcurrency = (prefs[Keys.MUX_CONCURRENCY] ?: 8).coerceIn(1, 64),
             xrayMuxXudpConcurrency = (prefs[Keys.MUX_XUDP] ?: 16).coerceIn(1, 64),
             xrayMuxProxyUdp443 = prefs[Keys.MUX_UDP443] ?: "reject",
@@ -135,7 +156,7 @@ class SettingsRepository(private val context: Context) {
             perAppProxyEnabled = prefs[Keys.PER_APP_ENABLED] ?: false,
             perAppBypassMode = prefs[Keys.PER_APP_BYPASS] ?: true,
             perAppPackages = prefs[Keys.PER_APP_PACKAGES] ?: emptySet(),
-            darkTheme = prefs[Keys.DARK_THEME] ?: true
+            darkTheme = (prefs[Keys.DARK_THEME] ?: true).also { cacheDarkTheme(it) }
         )
     }
 
@@ -271,9 +292,9 @@ class SettingsRepository(private val context: Context) {
                 subUpdateIntervalHours = (prefs[Keys.SUB_INTERVAL_HOURS] ?: 6).coerceIn(1, 168),
                 subUpdateOnStart = prefs[Keys.SUB_UPDATE_ON_START] ?: false,
                 fragmentPackets = prefs[Keys.FRAG_PACKETS] ?: "auto",
-                fragmentLength = prefs[Keys.FRAG_LENGTH] ?: "10-20",
-                fragmentInterval = prefs[Keys.FRAG_INTERVAL] ?: "5-15",
-                fragmentMaxSplit = prefs[Keys.FRAG_MAXSPLIT] ?: "20",
+                fragmentLength = prefs[Keys.FRAG_LENGTH] ?: "50-100",
+                fragmentInterval = prefs[Keys.FRAG_INTERVAL] ?: "10-20",
+                fragmentMaxSplit = prefs[Keys.FRAG_MAXSPLIT] ?: "10",
                 xrayMuxConcurrency = (prefs[Keys.MUX_CONCURRENCY] ?: 8).coerceIn(1, 64),
                 xrayMuxXudpConcurrency = (prefs[Keys.MUX_XUDP] ?: 16).coerceIn(1, 64),
                 xrayMuxProxyUdp443 = prefs[Keys.MUX_UDP443] ?: "reject",
@@ -340,6 +361,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PER_APP_PACKAGES] = updated.perAppPackages
             prefs[Keys.DARK_THEME] = updated.darkTheme
         }
+        cacheDarkTheme(updated.darkTheme)
     }
 
     suspend fun saveGeneratedSecret(secret: String) {

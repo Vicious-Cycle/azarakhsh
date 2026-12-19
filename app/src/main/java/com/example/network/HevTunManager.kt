@@ -54,10 +54,10 @@ object HevTunManager {
             sb.appendLine("  port: $mapDnsPort")
             sb.appendLine("  network: 100.64.0.0")
             sb.appendLine("  netmask: 255.192.0.0")
-            sb.appendLine("  cache-size: 10000")
+            sb.appendLine("  cache-size: 4096")
         }
         sb.appendLine("misc:")
-        sb.appendLine("  task-stack-size: 81920")
+        sb.appendLine("  task-stack-size: 65536")
         sb.appendLine("  tcp-read-write-timeout: 300000")
         sb.appendLine("  udp-read-write-timeout: 60000")
         sb.appendLine("  log-level: warn")

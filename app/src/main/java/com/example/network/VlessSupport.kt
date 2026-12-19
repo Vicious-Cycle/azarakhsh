@@ -374,13 +374,13 @@ object VlessProcessManager {
     @Volatile private var lastMux: Boolean = false
     @Volatile private var lastFakeDns: Boolean = false
     @Volatile private var lastFragPackets: String = "auto"
-    @Volatile private var lastFragLength: String = "10-20"
-    @Volatile private var lastFragInterval: String = "5-15"
-    @Volatile private var lastFragMaxSplit: String = "20"
+    @Volatile private var lastFragLength: String = "50-100"
+    @Volatile private var lastFragInterval: String = "10-20"
+    @Volatile private var lastFragMaxSplit: String = "10"
     @Volatile private var lastMuxConc: Int = 8
     @Volatile private var lastMuxXudp: Int = 16
     @Volatile private var lastMuxUdp443: String = "reject"
-    @Volatile private var lastXrayLogLevel: String = "info"
+    @Volatile private var lastXrayLogLevel: String = "warning"
 
     fun start(
         context: Context,
@@ -395,13 +395,13 @@ object VlessProcessManager {
         enableMux: Boolean = false,
         enableFakeDns: Boolean = false,
         fragmentPackets: String = "auto",
-        fragmentLength: String = "10-20",
-        fragmentInterval: String = "5-15",
-        fragmentMaxSplit: String = "20",
+        fragmentLength: String = "50-100",
+        fragmentInterval: String = "10-20",
+        fragmentMaxSplit: String = "10",
         muxConcurrency: Int = 8,
         muxXudpConcurrency: Int = 16,
         muxProxyUdp443: String = "reject",
-        xrayLogLevel: String = "info"
+        xrayLogLevel: String = "warning"
     ): Boolean {
         stop()
         if (!isRestart) synchronized(restartTs) { restartTs.clear() }
@@ -426,7 +426,7 @@ object VlessProcessManager {
             return false
         }
         return runCatching {
-            val extraArgs = mutableListOf<String>()
+            val extraArgs = mutableListOf("-gc-percent", "50", "-mem-limit-mb", "64")
             if (enableFragment) {
                 if (fragmentPackets.isNotBlank()) { extraArgs.add("-frag-packets"); extraArgs.add(fragmentPackets.trim()) }
                 if (fragmentLength.isNotBlank()) { extraArgs.add("-frag-length"); extraArgs.add(fragmentLength.trim()) }
@@ -456,10 +456,16 @@ object VlessProcessManager {
                 extraArgs.add(poolFile.absolutePath)
             }
             val vlessArgs = coreArgs(bin, effectiveRawUrl.lines().first().trim(), SOCKS_PORT, cleanIpOverride, enableFragment) + extraArgs
-            val proc = ProcessBuilder(vlessArgs)
+            val pb = ProcessBuilder(vlessArgs)
                 .directory(context.noBackupFilesDir)
                 .redirectErrorStream(true)
-                .start()
+            // Android has no /etc/resolv.conf; pass real network DNS & system CA store to Xray/Go.
+            val dnsServers = DirectNetwork.systemDnsServers(context)
+            if (dnsServers.isNotEmpty()) pb.environment()["AZX_DNS"] = dnsServers.joinToString(",")
+            val certDir = listOf("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts")
+                .firstOrNull { File(it).isDirectory }
+            if (certDir != null) pb.environment()["SSL_CERT_DIR"] = certDir
+            val proc = pb.start()
             process = proc
             running.set(true)
             wanted = true
@@ -537,7 +543,19 @@ object VlessProcessManager {
                     }
                 }
             }
-            waitForPort()
+            val ready = waitForPort(proc)
+            if (!ready) {
+                if (process === proc) {
+                    wanted = false
+                    running.set(false)
+                    logJob?.cancel()
+                    logJob = null
+                    terminateProcess(proc)
+                    process = null
+                }
+                TunnelLogger.e(LogCategory.VPN, "VLESS-TIMEOUT", "هسته VLESS روی پورت 127.0.0.1:$SOCKS_PORT آماده نشد")
+                return false
+            }
             true
         }.onFailure { err ->
             TunnelLogger.e(LogCategory.VPN, "VLESS-ERR", "خطا در اجرای هسته VLESS", err.localizedMessage)
@@ -560,12 +578,26 @@ object VlessProcessManager {
         )
     }
 
-    /** Give the core up to ~2 s to open its SOCKS port so the first connections don't race it. */
-    private fun waitForPort() {
-        repeat(20) {
-            val ok = runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", SOCKS_PORT), 100) } }.isSuccess
-            if (ok || process?.isAlive != true) return
+    /** Wait up to ~3 s for Xray's local SOCKS5 port to open. Returns true only when alive & listening. */
+    private fun waitForPort(proc: Process): Boolean {
+        repeat(30) {
+            if (process !== proc || !wanted) return false
+            if (!proc.isAlive) return false
+            val ok = runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", SOCKS_PORT), 120) } }.isSuccess
+            if (ok) return true
             Thread.sleep(100)
+        }
+        return false
+    }
+
+    private fun terminateProcess(proc: Process?) {
+        if (proc == null) return
+        runCatching { proc.destroy() }
+        val exited = runCatching {
+            proc.waitFor(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+        if (!exited) {
+            runCatching { proc.destroyForcibly() }
         }
     }
 
@@ -574,7 +606,8 @@ object VlessProcessManager {
         running.set(false)
         logJob?.cancel()
         logJob = null
-        runCatching { process?.destroy() }
+        val old = process
         process = null
+        terminateProcess(old)
     }
 }

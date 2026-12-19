@@ -38,7 +38,7 @@ data class TunnelLogEntry(
 
 object TunnelLogger {
 
-    private const val MAX_ENTRIES = 6000
+    private const val MAX_ENTRIES = 1500
     private const val DEDUP_WINDOW_MS = 5_000L
     @Volatile var dedupEnabled: Boolean = false
     private val idGen = AtomicLong(1L)
@@ -91,7 +91,7 @@ object TunnelLogger {
             }
             val suppressedCount = prev?.second ?: 0
             if (dedupEnabled) recentDedup[dedupKey] = now to 0
-            if (recentDedup.size > 512) {
+            if (recentDedup.size > 256) {
                 val cutoff = now - DEDUP_WINDOW_MS * 2
                 recentDedup.entries.removeAll { it.value.first < cutoff }
             }

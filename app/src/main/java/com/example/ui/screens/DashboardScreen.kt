@@ -36,6 +36,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -77,6 +79,8 @@ fun DashboardScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     val isConnected = telemetry.connectionState == TunnelConnectionState.CONNECTED
+    val isLight = MaterialTheme.colorScheme.background.luminance() > 0.5f
+    val cardElevation = if (isLight) 1.5.dp else 0.dp
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -155,6 +159,7 @@ fun DashboardScreen(
                         .iosPressScale(pressedScale = 0.975f, haptic = true, onClick = onNavigateToServers),
                     shape = MaterialTheme.shapes.large,
                     color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = cardElevation,
                     border = BorderStroke(
                         0.8.dp,
                         if (isConnected) AzarakhshSuccess.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
@@ -266,22 +271,36 @@ fun DashboardScreen(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surface,
+                shadowElevation = cardElevation,
                 border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .padding(horizontal = 8.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TrafficStatMini("دریافت", formatBytesHuman(telemetry.totalDownloadBytes))
-                    TrafficStatMini("ارسال", formatBytesHuman(telemetry.totalUploadBytes))
-                    TrafficStatMini(
-                        "پینگ",
-                        if (telemetry.currentLatencyMs > 0) "${telemetry.currentLatencyMs}ms" else "—"
-                    )
-                    TrafficStatMini("پایداری", "${telemetry.stabilityScore.toInt()}%")
+                    TrafficStatMini("دریافت", formatBytesHuman(telemetry.totalDownloadBytes), modifier = Modifier.weight(1f))
+                    StatDivider()
+                    TrafficStatMini("ارسال", formatBytesHuman(telemetry.totalUploadBytes), modifier = Modifier.weight(1f))
+                    StatDivider()
+                    val pingValue = if (telemetry.currentLatencyMs > 0) "${telemetry.currentLatencyMs}ms" else "—"
+                    val pingColor = when {
+                        telemetry.currentLatencyMs <= 0 -> MaterialTheme.colorScheme.onSurfaceVariant
+                        telemetry.currentLatencyMs < 180 -> AzarakhshSuccess
+                        telemetry.currentLatencyMs < 400 -> AmberWarning
+                        else -> RoseError
+                    }
+                    TrafficStatMini("پینگ", pingValue, valueColor = pingColor, modifier = Modifier.weight(1f))
+                    StatDivider()
+                    val stab = telemetry.stabilityScore.toInt()
+                    val stabColor = when {
+                        !isConnected -> MaterialTheme.colorScheme.onSurfaceVariant
+                        stab >= 80 -> AzarakhshSuccess
+                        stab >= 50 -> AmberWarning
+                        else -> RoseError
+                    }
+                    TrafficStatMini("پایداری", "$stab%", valueColor = stabColor, modifier = Modifier.weight(1f))
                 }
             }
         }
@@ -292,6 +311,7 @@ fun DashboardScreen(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surface,
+                shadowElevation = cardElevation,
                 border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
                 Column(
@@ -345,6 +365,7 @@ fun DashboardScreen(
                             if (isConnected) onShowMessage("برای اعمال حالت VPN، اتصال را قطع و وصل کنید")
                         }
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                     QuickToggleRow(
                         icon = AppIcons.Tune,
                         title = "تکه‌تکه‌سازی TLS/REALITY (Fragment)",
@@ -352,6 +373,7 @@ fun DashboardScreen(
                         checked = settings.tlsFragmentation,
                         onCheckedChange = onToggleTlsFrag
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                     QuickToggleRow(
                         icon = AppIcons.Dns,
                         title = "اتصال با آی‌پی تمیز",
@@ -359,6 +381,7 @@ fun DashboardScreen(
                         checked = settings.cleanIpBinding,
                         onCheckedChange = onToggleCleanIp
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                     QuickToggleRow(
                         icon = AppIcons.Bolt,
                         title = "تلگرام هیبریدی (TGX + رله گوگل)",
@@ -376,8 +399,26 @@ fun DashboardScreen(
 }
 
 @Composable
-private fun TrafficStatMini(label: String, value: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+private fun StatDivider() {
+    Box(
+        modifier = Modifier
+            .width(0.7.dp)
+            .height(26.dp)
+            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+    )
+}
+
+@Composable
+private fun TrafficStatMini(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
@@ -389,7 +430,8 @@ private fun TrafficStatMini(label: String, value: String) {
                 text = value,
                 style = MaterialTheme.typography.labelLarge.copy(fontFamily = JetBrainsMonoFontFamily),
                 fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
+                color = valueColor,
+                maxLines = 1
             )
         }
     }

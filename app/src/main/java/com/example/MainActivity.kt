@@ -6,11 +6,17 @@ import androidx.compose.runtime.DisposableEffect
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -67,7 +73,6 @@ import com.example.ui.components.AzBarItem
 import com.example.ui.components.AzarakhshLogo
 import com.example.ui.components.AzarakhshBottomBar
 import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.InAppBrowserScreen
 import com.example.ui.screens.ReportsScreen
 import com.example.ui.screens.ScriptsGuideScreen
 import com.example.ui.screens.ServersScreen
@@ -90,7 +95,6 @@ private enum class AppTab(
 ) {
     CONNECT("dashboard", "اتصال", AppIcons.ShieldFilled, AppIcons.ShieldOutlined),
     SERVERS("servers", "سرورها", AppIcons.Hub, AppIcons.Hub),
-    BROWSER("browser", "مرورگر", AppIcons.Globe, AppIcons.Globe),
     GUIDE("settings", "تنظیمات", AppIcons.Tune, AppIcons.Tune)
 }
 
@@ -98,8 +102,17 @@ class MainActivity : ComponentActivity() {
     private val incomingConfig = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val initialDark = com.example.data.preferences.SettingsRepository.readDarkThemeCached(this)
+        window.setBackgroundDrawable(ColorDrawable(if (initialDark) 0xFF13151A.toInt() else 0xFFEDEAE2.toInt()))
         super.onCreate(savedInstanceState)
-        runCatching { enableEdgeToEdge() }
+        runCatching {
+            val style = if (initialDark) {
+                SystemBarStyle.dark(Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            }
+            enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+        }
         if (savedInstanceState == null) runCatching { handleIncoming(intent) }
         setContent {
             ScriptTunnelApp(
@@ -211,6 +224,20 @@ fun ScriptTunnelApp(
         }
     }
 
+    fun maybePromptBatteryOptimization() {
+        val pm = context.getSystemService(PowerManager::class.java) ?: return
+        if (pm.isIgnoringBatteryOptimizations(context.packageName)) return
+        val prefs = context.getSharedPreferences("vpn_bg_prefs", android.content.Context.MODE_PRIVATE)
+        if (prefs.getBoolean("battery_prompt_shown", false)) return
+        prefs.edit().putBoolean("battery_prompt_shown", true).apply()
+        runCatching {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:${context.packageName}")
+            }
+            context.startActivity(intent)
+        }
+    }
+
     fun requestStartTunnel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -228,6 +255,7 @@ fun ScriptTunnelApp(
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             vm.startVpnTunnel()
+            maybePromptBatteryOptimization()
         }
     }
 
@@ -253,7 +281,6 @@ fun ScriptTunnelApp(
             val target = when (id) {
                 "connect" -> AppTab.CONNECT
                 "servers" -> AppTab.SERVERS
-                "browser" -> AppTab.BROWSER
                 "reports" -> { showReportsInGuide = true; AppTab.GUIDE }
                 "guide" -> AppTab.GUIDE
                 else -> null
@@ -286,6 +313,23 @@ fun ScriptTunnelApp(
         if (showReportsInGuide) showReportsInGuide = false else currentTab = AppTab.CONNECT
     }
 
+    val activity = context as? ComponentActivity
+    LaunchedEffect(settings.darkTheme) {
+        if (activity != null) {
+            runCatching {
+                activity.window.setBackgroundDrawable(
+                    ColorDrawable(if (settings.darkTheme) 0xFF13151A.toInt() else 0xFFEDEAE2.toInt())
+                )
+                val style = if (settings.darkTheme) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+        }
+    }
+
     ScriptTunnelTheme(darkTheme = settings.darkTheme) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useNavRail = maxWidth >= 600.dp
@@ -295,17 +339,15 @@ fun ScriptTunnelApp(
                 contentWindowInsets = WindowInsets.safeDrawing,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
-                    if (currentTab != AppTab.BROWSER) {
-                        androidx.compose.runtime.CompositionLocalProvider(
-                            androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr
-                        ) {
-                            CenterAlignedTopAppBar(
-                                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                                    containerColor = MaterialTheme.colorScheme.background
-                                ),
-                                title = { AzarakhshLogo() }
-                            )
-                        }
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr
+                    ) {
+                        CenterAlignedTopAppBar(
+                            colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background
+                            ),
+                            title = { AzarakhshLogo() }
+                        )
                     }
                 },
                 bottomBar = {
@@ -428,18 +470,6 @@ fun ScriptTunnelApp(
                                 onSetProxyIp = vm::setProxyIp,
                                 onShowMessage = { vm.showMessage(it) },
                                 modifier = contentModifier
-                            )
-
-
-                            AppTab.BROWSER -> InAppBrowserScreen(
-                                isConnected = telemetry.connectionState == TunnelConnectionState.CONNECTED,
-                                isGasActive = settings.protocol == com.example.data.model.TunnelProtocol.GAS_PARALLEL ||
-                                    ((settings.protocol == com.example.data.model.TunnelProtocol.HYBRID_SMART ||
-                                        settings.protocol == com.example.data.model.TunnelProtocol.SOCKS5_LOCAL) &&
-                                        servers.any { it.endpointType == com.example.data.model.EndpointType.GAS_SCRIPT && it.isParallelActive }),
-                                localSocksPort = settings.localSocksPort,
-                                onNavigateToConnect = { currentTab = AppTab.CONNECT },
-                                modifier = Modifier.fillMaxSize()
                             )
 
                             AppTab.GUIDE -> if (showReportsInGuide) {

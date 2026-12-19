@@ -43,6 +43,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -71,36 +72,38 @@ fun AzarakhshBottomBar(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val barShape = RoundedCornerShape(32.dp)
+    val barShape = RoundedCornerShape(31.dp)
     val surface = MaterialTheme.colorScheme.surface
-    val outline = MaterialTheme.colorScheme.outline
+    val outline = MaterialTheme.colorScheme.outlineVariant
+    val isLight = MaterialTheme.colorScheme.background.luminance() > 0.5f
+    val shadowColor = Color.Black.copy(alpha = if (isLight) 0.14f else 0.42f)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 10.dp)
+            .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 12.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(66.dp)
+                .height(62.dp)
                 .shadow(
-                    elevation = 8.dp,
+                    elevation = if (isLight) 12.dp else 10.dp,
                     shape = barShape,
-                    ambientColor = Color.Black.copy(alpha = 0.45f),
-                    spotColor = Color.Black.copy(alpha = 0.45f)
+                    ambientColor = shadowColor,
+                    spotColor = shadowColor
                 )
                 .background(
                     color = surface,
                     shape = barShape
                 )
                 .border(
-                    width = 0.8.dp,
-                    color = outline,
+                    width = 0.7.dp,
+                    color = outline.copy(alpha = if (isLight) 0.85f else 0.7f),
                     shape = barShape
                 )
-                .padding(6.dp),
+                .padding(5.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -108,8 +111,9 @@ fun AzarakhshBottomBar(
                 BarItem(
                     item = item,
                     selected = index == selectedIndex,
+                    isLight = isLight,
                     onClick = { onSelect(index) },
-                    modifier = Modifier.weight(if (index == selectedIndex) 2.3f else 1f)
+                    modifier = Modifier.weight(if (index == selectedIndex) 1.75f else 1f)
                 )
             }
         }
@@ -120,11 +124,12 @@ fun AzarakhshBottomBar(
 private fun androidx.compose.foundation.layout.RowScope.BarItem(
     item: AzBarItem,
     selected: Boolean,
+    isLight: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val accent = Color(0xFFF59E0B)
-    val pillBg = MaterialTheme.colorScheme.surfaceVariant
+    val accent = if (isLight) Color(0xFFB4690E) else Color(0xFFF59E0B)
+    val pillBg = accent.copy(alpha = if (isLight) 0.12f else 0.15f)
 
     val pillAlpha by animateFloatAsState(
         targetValue = if (selected) 1f else 0f,

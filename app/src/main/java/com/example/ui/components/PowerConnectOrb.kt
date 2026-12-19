@@ -107,6 +107,37 @@ private val ErrorPalette = OrbPalette(
 
 private val SphereDark = Color(0xFF0B0D11)
 
+// Bespoke light-mode palettes so the orb looks like tactile luminous glass on warm paper (#EDEAE2)
+// instead of a harsh pitch-black disc.
+private val LightIdlePalette = OrbPalette(
+    c1 = Color(0xFFFFFFFF), c2 = Color(0xFFD9C7A3),
+    base = Color(0xFFE8A317), baseA = 0.24f, inner = 0.16f,
+    swirlSlow = 0f, swirlFast = 0f, rim = 0.45f, glow = 0.08f, waves = 0f,
+    glyph = Color(0xFF9A6200), glyphShadow = 0.08f
+)
+private val LightBusyPalette = OrbPalette(
+    c1 = Color(0xFFFDE68A), c2 = Color(0xFFF59E0B),
+    base = Color(0xFFD97706), baseA = 0.92f, inner = 0.38f,
+    swirlSlow = 0f, swirlFast = 0.72f, rim = 1f, glow = 0.26f, waves = 0f,
+    glyph = Color.White, glyphShadow = 0.20f
+)
+private val LightConnectedPalette = OrbPalette(
+    c1 = Color(0xFF6EE7B7), c2 = Color(0xFF10B981),
+    base = Color(0xFF059669), baseA = 0.92f, inner = 0.38f,
+    swirlSlow = 0.62f, swirlFast = 0f, rim = 1f, glow = 0.26f, waves = 1f,
+    glyph = Color.White, glyphShadow = 0.20f
+)
+private val LightErrorPalette = OrbPalette(
+    c1 = Color(0xFFFCA5A5), c2 = Color(0xFFEF4444),
+    base = Color(0xFFDC2626), baseA = 0.90f, inner = 0.36f,
+    swirlSlow = 0.58f, swirlFast = 0f, rim = 1f, glow = 0.24f, waves = 0f,
+    glyph = Color.White, glyphShadow = 0.20f
+)
+
+private val LightSphereTop = Color(0xFFFFFEFA)
+private val LightSphereBottom = Color(0xFFE7E2D8)
+private val LightShadowTint = Color(0xFF2B2620)
+
 /** Lightning bolt in a 24x24 box (sharp corners, same path as the web demo). */
 private val BoltPath24: Path = Path().apply {
     moveTo(13.6f, 1.5f)
@@ -158,14 +189,23 @@ fun PowerConnectOrb(
     val isBusy = state == TunnelConnectionState.CONNECTING || state == TunnelConnectionState.RECONNECTING
     val isError = state == TunnelConnectionState.ERROR
 
-    val palette = when {
-        isConnected -> ConnectedPalette
-        isBusy -> BusyPalette
-        isError -> ErrorPalette
-        else -> IdlePalette
-    }
     val isLightTheme = MaterialTheme.colorScheme.background.luminance() > 0.5f
-    val shadowScale = if (isLightTheme) 0.35f else 1f
+    val palette = if (isLightTheme) {
+        when {
+            isConnected -> LightConnectedPalette
+            isBusy -> LightBusyPalette
+            isError -> LightErrorPalette
+            else -> LightIdlePalette
+        }
+    } else {
+        when {
+            isConnected -> ConnectedPalette
+            isBusy -> BusyPalette
+            isError -> ErrorPalette
+            else -> IdlePalette
+        }
+    }
+    val shadowScale = if (isLightTheme) 0.28f else 1f
 
     // ----- state transitions (States are read only inside draw lambdas) -----
     val c1 = animateColorAsState(palette.c1, tween(500), label = "c1")
@@ -258,16 +298,17 @@ fun PowerConnectOrb(
             }
 
             // soft drop shadow (a blurred disc moved down), approximated by a stepped radial gradient
-            val sc = Offset(c.x, c.y + 0.153f * d)
-            val sr = r + 0.21f * d
+            val sc = Offset(c.x, c.y + (if (isLightTheme) 0.12f else 0.153f) * d)
+            val sr = r + (if (isLightTheme) 0.18f else 0.21f) * d
             val a = 0.7f * shadowScale
+            val shadowColor = if (isLightTheme) LightShadowTint else Color.Black
             drawCircle(
                 brush = Brush.radialGradient(
-                    0.00f to Color.Black.copy(alpha = a * 0.85f),
-                    0.50f to Color.Black.copy(alpha = a * 0.75f),
-                    0.70f to Color.Black.copy(alpha = a * 0.45f),
-                    0.90f to Color.Black.copy(alpha = a * 0.10f),
-                    1.00f to Color.Black.copy(alpha = 0f),
+                    0.00f to shadowColor.copy(alpha = a * 0.85f),
+                    0.50f to shadowColor.copy(alpha = a * 0.65f),
+                    0.72f to shadowColor.copy(alpha = a * 0.35f),
+                    0.90f to shadowColor.copy(alpha = a * 0.08f),
+                    1.00f to shadowColor.copy(alpha = 0f),
                     center = sc,
                     radius = sr
                 ),
@@ -330,8 +371,27 @@ fun PowerConnectOrb(
                 val c1v = c1.value
                 val c2v = c2.value
 
-                // dark body
-                drawRect(SphereDark)
+                // sphere body: deep glass in dark mode, luminous porcelain/tinted glass in light mode
+                if (isLightTheme) {
+                    val activeMix = baseA.value.coerceIn(0f, 1f)
+                    val topColor = Color(
+                        red = LightSphereTop.red + (baseC.red * 0.78f - LightSphereTop.red) * (if (isConnected || isBusy || isError) activeMix * 0.92f else 0f),
+                        green = LightSphereTop.green + (baseC.green * 0.78f - LightSphereTop.green) * (if (isConnected || isBusy || isError) activeMix * 0.92f else 0f),
+                        blue = LightSphereTop.blue + (baseC.blue * 0.78f - LightSphereTop.blue) * (if (isConnected || isBusy || isError) activeMix * 0.92f else 0f),
+                        alpha = 1f
+                    )
+                    val bottomColor = Color(
+                        red = LightSphereBottom.red + (baseC.red * 0.55f - LightSphereBottom.red) * (if (isConnected || isBusy || isError) activeMix * 0.92f else 0f),
+                        green = LightSphereBottom.green + (baseC.green * 0.55f - LightSphereBottom.green) * (if (isConnected || isBusy || isError) activeMix * 0.92f else 0f),
+                        blue = LightSphereBottom.blue + (baseC.blue * 0.55f - LightSphereBottom.blue) * (if (isConnected || isBusy || isError) activeMix * 0.92f else 0f),
+                        alpha = 1f
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(listOf(topColor, bottomColor))
+                    )
+                } else {
+                    drawRect(SphereDark)
+                }
 
                 // bottom-lit gradient: same-colour alpha fade == CSS premultiplied result over dark
                 val bc = Offset(c.x, c.y - r + 1.18f * d)
@@ -367,7 +427,12 @@ fun PowerConnectOrb(
 
                 // fine light ring on the edge
                 drawCircle(
-                    color = Color.White.copy(alpha = 0.10f),
+                    color = if (isLightTheme) {
+                        if (isConnected || isBusy || isError) Color.White.copy(alpha = 0.28f)
+                        else LightShadowTint.copy(alpha = 0.10f)
+                    } else {
+                        Color.White.copy(alpha = 0.10f)
+                    },
                     radius = r - 0.5.dp.toPx(),
                     center = c,
                     style = Stroke(width = 1.dp.toPx())
@@ -387,7 +452,7 @@ fun PowerConnectOrb(
             val specTop = c.y - r - 0.005f * d
             drawOval(
                 brush = Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0f)),
+                    listOf(Color.White.copy(alpha = if (isLightTheme) 0.52f else 0.34f), Color.White.copy(alpha = 0f)),
                     startY = specTop,
                     endY = specTop + specH
                 ),
