@@ -259,6 +259,7 @@ func main() {
 	}
 
 	if *mode == "wg" {
+		vless.InstallAndroidResolver()
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 		startControlAPI(*apiAddr, rt, nil)

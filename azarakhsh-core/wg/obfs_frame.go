@@ -66,10 +66,9 @@ func fastInt(n int) int {
 	return mrand.IntN(n)
 }
 
-// deriveFrameKey stretches the shared secret with PBKDF2-HMAC-SHA256
-// (300k rounds, once per start) so a short key is an expensive offline guess
-// for someone holding a captured frame. The salt is fixed (the wire format has
-// no room for a per-user salt), so use a long random key anyway.
+// deriveFrameKey derives the 256-bit frame master key from the shared secret
+// using HKDF-SHA256 with a versioned domain-separation salt/info. Use a long
+// random key (16+ chars) since the wire format has no per-user salt.
 func deriveFrameKey(secret string) ([32]byte, error) {
 	var k [32]byte
 	b, err := hkdf.Key(sha256.New, []byte(secret), []byte("azx-wg-frame-v2"), "frame-master", 32)
@@ -281,7 +280,7 @@ func (c *frameCodec) maybeJunk() []byte {
 	if fastInt(48) != 0 {
 		return nil
 	}
-	now := time.Now()
+	now := c.now()
 	c.mu.Lock()
 	if now.Sub(c.lastJunk) < 400*time.Millisecond {
 		c.mu.Unlock()
@@ -334,10 +333,25 @@ func NewFramedBind(codec *frameCodec) *ObfsBind {
 
 // sendFramed wraps and sends bufs (one sendmmsg for the whole batch). A
 // handshake initiation is preceded by a junk burst; any packet may be
-// followed by a junk frame.
-func (b *ObfsBind) sendFramed(pc net.PacketConn, pc4 *ipv4.PacketConn, dst *net.UDPAddr, bufs [][]byte) error {
+// followed by a junk frame. Uses activeDest so backup endpoint failover works
+// in frame mode too.
+func (b *ObfsBind) sendFramed(pc net.PacketConn, pc4 *ipv4.PacketConn, fallback *net.UDPAddr, bufs [][]byte) error {
 	c := b.codec
-	msgs := make([]ipv4.Message, 0, len(bufs)+2)
+	dst := b.activeDest(fallback)
+	sb := sendBatchPool.Get().(*sendBatch)
+	sb.msgs = sb.msgs[:0]
+	needed := len(bufs) * 2
+	if cap(sb.slots) < needed {
+		sb.slots = make([][]byte, needed)
+	}
+	msgs := sb.msgs
+	slots := sb.slots[:needed]
+	defer func() {
+		clear(slots[:needed])
+		sb.msgs = msgs[:0]
+		sendBatchPool.Put(sb)
+	}()
+	slotIdx := 0
 	flush := func() error {
 		for len(msgs) > 0 {
 			n, err := pc4.WriteBatch(msgs, 0)
@@ -364,10 +378,14 @@ func (b *ObfsBind) sendFramed(pc net.PacketConn, pc4 *ipv4.PacketConn, dst *net.
 		}
 		fr := c.wrap(buf)
 		b.tm.txWG(len(fr), buf)
-		msgs = append(msgs, ipv4.Message{Buffers: [][]byte{fr}, Addr: dst})
+		slots[slotIdx] = fr
+		msgs = append(msgs, ipv4.Message{Buffers: slots[slotIdx : slotIdx+1], Addr: dst})
+		slotIdx++
 		if jf := c.maybeJunk(); jf != nil {
 			b.tm.txJunkFrame(len(jf))
-			msgs = append(msgs, ipv4.Message{Buffers: [][]byte{jf}, Addr: dst})
+			slots[slotIdx] = jf
+			msgs = append(msgs, ipv4.Message{Buffers: slots[slotIdx : slotIdx+1], Addr: dst})
+			slotIdx++
 		}
 	}
 	return flush()

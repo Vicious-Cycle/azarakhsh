@@ -21,7 +21,8 @@ import (
 // working: WireGuard simply sees the new source port.
 const (
 	shimMaxSessions = 2048
-	shimIdle        = 4 * time.Minute
+	shimIdle        = 90 * time.Second
+	shimPumpBufSize = 4096
 )
 
 type shimSession struct {
@@ -35,7 +36,7 @@ type shim struct {
 	codec    *frameCodec
 	verbose  bool
 
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	sess map[string]*shimSession
 }
 
@@ -102,6 +103,12 @@ func (s *shim) serve(ctx context.Context) error {
 
 func (s *shim) session(from net.Addr) *shimSession {
 	key := from.String()
+	s.mu.RLock()
+	ss, ok := s.sess[key]
+	s.mu.RUnlock()
+	if ok {
+		return ss
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ss, ok := s.sess[key]; ok {
@@ -114,7 +121,7 @@ func (s *shim) session(from net.Addr) *shimSession {
 	if err != nil {
 		return nil
 	}
-	ss := &shimSession{up: up}
+	ss = &shimSession{up: up}
 	ss.last.Store(time.Now().UnixNano())
 	s.sess[key] = ss
 	if s.verbose {
@@ -127,7 +134,7 @@ func (s *shim) session(from net.Addr) *shimSession {
 // pump copies the WireGuard server's replies back to the client, wrapped.
 func (s *shim) pump(key string, ss *shimSession, client net.Addr) {
 	defer s.drop(key, ss)
-	buf := make([]byte, 65535)
+	buf := make([]byte, shimPumpBufSize)
 	for {
 		n, err := ss.up.Read(buf)
 		if err != nil {

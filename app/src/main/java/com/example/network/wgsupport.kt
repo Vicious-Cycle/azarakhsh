@@ -163,10 +163,12 @@ object WgProcessManager {
                 cmd.add("9s")
             }
             // TUN is handled in-process by hev-socks5-tunnel
-            val proc = ProcessBuilder(cmd)
+            val pb = ProcessBuilder(cmd)
                 .directory(context.noBackupFilesDir)
                 .redirectErrorStream(true)
-                .start()
+            val dnsServers = DirectNetwork.systemDnsServers(context)
+            if (dnsServers.isNotEmpty()) pb.environment()["AZX_DNS"] = dnsServers.joinToString(",")
+            val proc = pb.start()
             process = proc
             running.set(true)
             wanted = true
@@ -342,7 +344,10 @@ object WgProcessManager {
                 "-wg-stats", "2s"
                 // watchdog stays ON (default): the probe must behave like the real tunnel
             )
-            val p = ProcessBuilder(cmd).directory(ctx.cacheDir).redirectErrorStream(true).start()
+            val pb = ProcessBuilder(cmd).directory(ctx.cacheDir).redirectErrorStream(true)
+            val dnsServers = DirectNetwork.systemDnsServers(ctx)
+            if (dnsServers.isNotEmpty()) pb.environment()["AZX_DNS"] = dnsServers.joinToString(",")
+            val p = pb.start()
             proc = p
             Thread {
                 runCatching {

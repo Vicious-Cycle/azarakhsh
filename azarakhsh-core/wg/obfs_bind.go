@@ -372,6 +372,29 @@ func (b *ObfsBind) noteSendResult(err error) {
 	}
 }
 
+func (b *ObfsBind) sendInitJunkOrDecoys(pc net.PacketConn, dst *net.UDPAddr, pkt []byte, obfs bool) {
+	if !isDecoyTarget(pkt) {
+		return
+	}
+	if b.awg.Enabled() && b.awg.Jc > 0 {
+		for j := 0; j < b.awg.Jc; j++ {
+			jn := b.awg.Jmin
+			if b.awg.Jmax > b.awg.Jmin {
+				jn += fastInt(b.awg.Jmax - b.awg.Jmin + 1)
+			}
+			if jn > 0 {
+				jp := make([]byte, jn)
+				_, _ = rand.Read(jp)
+				_, _ = pc.WriteTo(jp, dst)
+			}
+		}
+		return
+	}
+	if obfs {
+		b.maybeSendDecoys(pc, dst, pkt)
+	}
+}
+
 func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.mu.Lock()
 	pc := b.pc
@@ -392,32 +415,17 @@ func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	}
 
 	if len(bufs) == 1 {
-		isInit := isDecoyTarget(bufs[0])
-		if b.awg.Enabled() && isInit && b.awg.Jc > 0 {
-			for j := 0; j < b.awg.Jc; j++ {
-				jn := b.awg.Jmin
-				if b.awg.Jmax > b.awg.Jmin {
-					jn += randInt(b.awg.Jmax - b.awg.Jmin + 1)
-				}
-				if jn > 0 {
-					jp := make([]byte, jn)
-					_, _ = rand.Read(jp)
-					_, _ = pc.WriteTo(jp, we.ua)
-				}
-			}
-		} else if obfs {
-			b.maybeSendDecoys(pc, we.ua, bufs[0])
-		}
 		dst := b.activeDest(we.ua)
+		b.sendInitJunkOrDecoys(pc, dst, bufs[0], obfs)
 		wirePkt := b.awgWrap(bufs[0])
 		_, err := pc.WriteTo(wirePkt, dst)
 		if err == nil {
 			b.tm.txWG(len(bufs[0]), bufs[0])
 			if obfs && isDecoyTarget(bufs[0]) {
-				dup := append([]byte(nil), bufs[0]...)
+				dup := append([]byte(nil), wirePkt...)
 				go func() {
 					time.Sleep(8 * time.Millisecond)
-					_, _ = pc.WriteTo(dup, we.ua)
+					_, _ = pc.WriteTo(dup, dst)
 				}()
 			}
 		}
@@ -426,8 +434,8 @@ func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	}
 
 	// Several packets: send them with one sendmmsg. Packets that need decoys
-	// in front of them (handshake / keepalive) flush the pending batch first
-	// so the on-wire order is unchanged.
+	// or AWG junk in front of them flush the pending batch first so the
+	// on-wire order is unchanged.
 	sb := sendBatchPool.Get().(*sendBatch)
 	sb.msgs = sb.msgs[:0]
 	if cap(sb.slots) < len(bufs) {
@@ -436,6 +444,7 @@ func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	msgs := sb.msgs
 	slots := sb.slots[:len(bufs)]
 	defer func() {
+		clear(slots)
 		sb.msgs = msgs[:0]
 		sendBatchPool.Put(sb)
 	}()
@@ -453,13 +462,13 @@ func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return nil
 	}
 	for i, buf := range bufs {
-		if obfs && isDecoyTarget(buf) {
+		dst := b.activeDest(we.ua)
+		if isDecoyTarget(buf) && (obfs || (b.awg.Enabled() && b.awg.Jc > 0)) {
 			if err := flush(); err != nil {
 				return err
 			}
-			b.maybeSendDecoys(pc, we.ua, buf)
+			b.sendInitJunkOrDecoys(pc, dst, buf, obfs)
 		}
-		dst := b.activeDest(we.ua)
 		wirePkt := b.awgWrap(buf)
 		slots[i] = wirePkt
 		b.tm.txWG(len(buf), buf)
@@ -579,10 +588,5 @@ func buildDecoyPacket(kind int) []byte {
 }
 
 func randInt(n int) int {
-	if n <= 1 {
-		return 0
-	}
-	var b [2]byte
-	_, _ = rand.Read(b[:])
-	return int(binary.BigEndian.Uint16(b[:])) % n
+	return fastInt(n)
 }
