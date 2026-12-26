@@ -38,7 +38,7 @@ data class TunnelLogEntry(
 
 object TunnelLogger {
 
-    private const val MAX_ENTRIES = 1500
+    private const val MAX_ENTRIES = 450
     private const val DEDUP_WINDOW_MS = 5_000L
     @Volatile var dedupEnabled: Boolean = false
     private val idGen = AtomicLong(1L)
@@ -48,7 +48,7 @@ object TunnelLogger {
 
     // Publishing a full copy of the buffer (up to 4000 rows) to the UI on EVERY line burned CPU
     // (a busy tunnel logs dozens of lines per second). Now at most ~2.5 publishes per second.
-    private const val PUBLISH_INTERVAL_MS = 400L
+    private const val PUBLISH_INTERVAL_MS = 750L
     @Volatile private var lastPublishMs = 0L
     @Volatile private var publishScheduled = false
     private val flusher = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
@@ -151,6 +151,21 @@ object TunnelLogger {
 
     fun e(category: LogCategory, tag: String, message: String, details: String? = null) =
         log(LogLevel.ERROR, category, tag, message, details)
+
+    fun trimForLowMemory(keepLast: Int = 150) {
+        synchronized(lock) {
+            val target = keepLast.coerceAtLeast(0)
+            while (buffer.size > target) {
+                buffer.removeFirst()
+            }
+            if (recentDedup.size > 64) {
+                recentDedup.clear()
+            }
+            if (!_isPaused.value) {
+                _logs.value = buffer.reversed()
+            }
+        }
+    }
 
     fun clear() {
         synchronized(lock) {

@@ -251,7 +251,7 @@ object VlessHunter {
         try {
             val pingArgs = buildList {
                 add(bin.absolutePath); add("-mode"); add("vless-ping")
-                add("-api"); add(""); add("-mem-limit-mb"); add("256"); add("-gc-percent"); add("50")
+                add("-api"); add(""); add("-mem-limit-mb"); add("96"); add("-gc-percent"); add("40")
                 if (enableFragment) {
                     add("-frag")
                     if (fragmentPackets.isNotBlank()) { add("-frag-packets"); add(fragmentPackets.trim()) }

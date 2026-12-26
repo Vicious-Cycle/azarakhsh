@@ -152,8 +152,8 @@ object WgProcessManager {
                 "-socks", "127.0.0.1:$SOCKS_PORT",
                 "-wg-obfs=$obfEnabled",
                 "-wg-stats", "10s",
-                "-gc-percent", "50",
-                "-mem-limit-mb", "64"
+                "-gc-percent", "40",
+                "-mem-limit-mb", "48"
             )
             if (com.example.BuildConfig.DEBUG) {
                 cmd.add("-wg-v")

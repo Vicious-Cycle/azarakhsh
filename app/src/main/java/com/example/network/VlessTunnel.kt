@@ -79,8 +79,8 @@ object VlessUdpRelay {
     }
 
     private val sessions = ConcurrentHashMap<Long, Session>()
-    private const val MAX_SESSIONS = 128
-    private const val IDLE_MS = 60_000L
+    private const val MAX_SESSIONS = 64
+    private const val IDLE_MS = 45_000L
 
     fun shouldRelay(dstPort: Int): Boolean = (VlessProcessManager.isRunning() || WgProcessManager.isRunning()) && dstPort != 443
 

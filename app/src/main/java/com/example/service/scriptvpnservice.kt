@@ -115,6 +115,9 @@ class ScriptVpnService : VpnService() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
             runCatching { BypassOkHttpFactory.trimIdleConnections() }
+            runCatching { evictProbeClient() }
+            val keep = if (level >= TRIM_MEMORY_RUNNING_CRITICAL) 80 else 200
+            runCatching { TunnelLogger.trimForLowMemory(keep) }
         }
     }
 
@@ -378,22 +381,42 @@ class ScriptVpnService : VpnService() {
      * Certificates are NOT checked here on purpose: the MITM path re-signs HTTPS and this probe only measures
      * whether a full response arrives; nothing private is sent.
      */
-    private fun probeThroughLocalSocks(port: Int, extendedGasTimeout: Boolean = false, slowTunnel: Boolean = false): Boolean {
-        val trustAll = object : javax.net.ssl.X509TrustManager {
+    @Volatile private var cachedProbeClient: okhttp3.OkHttpClient? = null
+    @Volatile private var cachedProbePort: Int = -1
+    private val probeTrustAll by lazy {
+        object : javax.net.ssl.X509TrustManager {
             override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
             override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
             override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
         }
-        val ssl = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustAll), java.security.SecureRandom()) }
-        val client = okhttp3.OkHttpClient.Builder()
+    }
+    private val probeSslContext by lazy {
+        javax.net.ssl.SSLContext.getInstance("TLS").apply { init(null, arrayOf(probeTrustAll), java.security.SecureRandom()) }
+    }
+
+    private fun evictProbeClient() {
+        cachedProbeClient?.connectionPool?.evictAll()
+        cachedProbeClient = null
+        cachedProbePort = -1
+    }
+
+    private fun probeThroughLocalSocks(port: Int, extendedGasTimeout: Boolean = false, slowTunnel: Boolean = false): Boolean {
+        val base = cachedProbeClient?.takeIf { cachedProbePort == port } ?: okhttp3.OkHttpClient.Builder()
             .proxy(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", port)))
-            .sslSocketFactory(ssl.socketFactory, trustAll)
+            .sslSocketFactory(probeSslContext.socketFactory, probeTrustAll)
             .hostnameVerifier { _, _ -> true }
+            .retryOnConnectionFailure(false)
+            .followRedirects(false)
+            .build()
+            .also {
+                cachedProbeClient?.connectionPool?.evictAll()
+                cachedProbeClient = it
+                cachedProbePort = port
+            }
+        val client = base.newBuilder()
             .connectTimeout(if (slowTunnel) 30 else if (extendedGasTimeout) 12 else 9, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(if (slowTunnel) 35 else if (extendedGasTimeout) 20 else 10, java.util.concurrent.TimeUnit.SECONDS)
             .callTimeout(if (slowTunnel) 50 else if (extendedGasTimeout) 28 else 15, java.util.concurrent.TimeUnit.SECONDS)
-            .retryOnConnectionFailure(false)
-            .followRedirects(false)
             .build()
         val targets = listOf("https://www.google.com/generate_204", "https://cp.cloudflare.com/generate_204")
         for (u in targets) {
@@ -1052,6 +1075,7 @@ class ScriptVpnService : VpnService() {
         BypassOkHttpFactory.datagramProtector = null
         runCatching { tunInterface?.close() }
         tunInterface = null
+        evictProbeClient()
         releaseWakeLock()
     }
 

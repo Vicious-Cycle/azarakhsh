@@ -66,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.TunnelConnectionState
 import com.example.ui.components.AppIcons
@@ -100,6 +101,7 @@ private enum class AppTab(
 
 class MainActivity : ComponentActivity() {
     private val incomingConfig = mutableStateOf<String?>(null)
+    private var lonaRestoredOnce = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val initialDark = com.example.data.preferences.SettingsRepository.readDarkThemeCached(this)
@@ -124,8 +126,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // after the user grants file access (or on a fresh install) pull Lona's memory back from /LonaAi
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { runCatching { com.example.core.AppContainer.get(this@MainActivity).lonaAiEngine.restoreFromPhoneIfFresh() } }
+        // pull Lona's memory back once per process using lifecycle-aware scope
+        if (!lonaRestoredOnce) {
+            lonaRestoredOnce = true
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { com.example.core.AppContainer.get(this@MainActivity).lonaAiEngine.restoreFromPhoneIfFresh() }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -155,25 +162,7 @@ fun ScriptTunnelApp(
 ) {
     val context = LocalContext.current
     val settings by vm.settings.collectAsStateWithLifecycle()
-    val telemetry by vm.telemetry.collectAsStateWithLifecycle()
-    val savedCfTokens by vm.savedCfTokens.collectAsStateWithLifecycle()
-    val servers by vm.servers.collectAsStateWithLifecycle()
-    val cleanIps by vm.cleanIps.collectAsStateWithLifecycle()
-    val reports by vm.reports.collectAsStateWithLifecycle()
-    val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
-    val isTestingPool by vm.isTestingPool.collectAsStateWithLifecycle()
-    val secretKey by vm.generatedSecret.collectAsStateWithLifecycle()
     val banner by vm.banner.collectAsStateWithLifecycle()
-    val logs by vm.logs.collectAsStateWithLifecycle()
-    val isLogsPaused by vm.isLogsPaused.collectAsStateWithLifecycle()
-    val isMitmCaInstalled by vm.isMitmCaInstalled.collectAsStateWithLifecycle()
-    val isProbing by vm.isProbing.collectAsStateWithLifecycle()
-    val cfDeployState by vm.cfDeployState.collectAsStateWithLifecycle()
-    val wgUsage by vm.wgUsage.collectAsStateWithLifecycle()
-    val todayTunnelBytes by vm.todayTunnelBytes.collectAsStateWithLifecycle()
-    val todayObfsBytes by vm.todayObfsBytes.collectAsStateWithLifecycle()
-    val appUsageList by vm.appUsageList.collectAsStateWithLifecycle()
-    val hasUsagePermission by vm.hasUsagePermission.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(AppTab.CONNECT) }
     var showReportsInGuide by rememberSaveable { mutableStateOf(false) }
@@ -197,10 +186,16 @@ fun ScriptTunnelApp(
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                com.example.core.mitm.MitmCa.cancelCaGuideNotification(context)
-                vm.refreshMitmCaStatus()
-                vm.refreshDataUsageStats()
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> vm.isUiActive = true
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> vm.isUiActive = false
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    vm.isUiActive = true
+                    com.example.core.mitm.MitmCa.cancelCaGuideNotification(context)
+                    vm.refreshMitmCaStatus()
+                    vm.refreshDataUsageStats()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -231,16 +226,22 @@ fun ScriptTunnelApp(
     }
 
     fun maybePromptBatteryOptimization() {
-        val pm = context.getSystemService(PowerManager::class.java) ?: return
-        if (pm.isIgnoringBatteryOptimizations(context.packageName)) return
         val prefs = context.getSharedPreferences("vpn_bg_prefs", android.content.Context.MODE_PRIVATE)
-        if (prefs.getBoolean("battery_prompt_shown", false)) return
-        prefs.edit().putBoolean("battery_prompt_shown", true).apply()
-        runCatching {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:${context.packageName}")
+        val pm = context.getSystemService(PowerManager::class.java)
+        if (pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName) && !prefs.getBoolean("battery_prompt_shown", false)) {
+            prefs.edit().putBoolean("battery_prompt_shown", true).apply()
+            runCatching {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                }
+                context.startActivity(intent)
             }
-            context.startActivity(intent)
+        }
+        val maker = Build.MANUFACTURER.orEmpty().lowercase()
+        val isXiaomi = maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco")
+        if (isXiaomi && !prefs.getBoolean("miui_bg_tip_shown", false)) {
+            prefs.edit().putBoolean("miui_bg_tip_shown", true).apply()
+            vm.showMessage("شیائومی/MIUI: برای بسته نشدن در پس‌زمینه، Autostart، Battery: No restrictions و قفل در Recent Apps را فعال کنید.")
         }
     }
 
@@ -266,7 +267,7 @@ fun ScriptTunnelApp(
     }
 
     fun requestStartOrStopTunnel() {
-        val state = telemetry.connectionState
+        val state = vm.telemetry.value.connectionState
         if (state == TunnelConnectionState.CONNECTED ||
             state == TunnelConnectionState.CONNECTING ||
             state == TunnelConnectionState.RECONNECTING
@@ -424,68 +425,90 @@ fun ScriptTunnelApp(
                             label = "iosTabTransition"
                         ) { tab ->
                         when (tab) {
-                            AppTab.CONNECT -> DashboardScreen(
-                                telemetry = telemetry,
-                                settings = settings,
-                                wgUsage = wgUsage,
-                                todayTunnelBytes = todayTunnelBytes,
-                                todayObfsBytes = todayObfsBytes,
-                                appUsageList = appUsageList,
-                                hasUsagePermission = hasUsagePermission,
-                                onPowerClick = { requestStartOrStopTunnel() },
-                                onRefreshUsage = vm::refreshDataUsageStats,
-                                onToggleBypassApp = vm::toggleBypassAppFromDashboard,
-                                onToggleTlsFrag = vm::toggleTlsFragmentation,
-                                onToggleTgHybrid = vm::toggleTgHybrid,
-                                onToggleTgHybridAllTraffic = vm::toggleTgHybridAllTraffic,
-                                onToggleCleanIp = vm::toggleCleanIpBinding,
-                                onToggleVpnMode = vm::toggleVpnMode,
-                                onNavigateToServers = { currentTab = AppTab.SERVERS },
-                                onNavigateToSettings = { currentTab = AppTab.GUIDE },
-                                onShowMessage = { vm.showMessage(it) },
-                                modifier = contentModifier
-                            )
+                            AppTab.CONNECT -> {
+                                val telemetry by vm.telemetry.collectAsStateWithLifecycle()
+                                val wgUsage by vm.wgUsage.collectAsStateWithLifecycle()
+                                val todayTunnelBytes by vm.todayTunnelBytes.collectAsStateWithLifecycle()
+                                val todayObfsBytes by vm.todayObfsBytes.collectAsStateWithLifecycle()
+                                val appUsageList by vm.appUsageList.collectAsStateWithLifecycle()
+                                val hasUsagePermission by vm.hasUsagePermission.collectAsStateWithLifecycle()
+                                DashboardScreen(
+                                    telemetry = telemetry,
+                                    settings = settings,
+                                    wgUsage = wgUsage,
+                                    todayTunnelBytes = todayTunnelBytes,
+                                    todayObfsBytes = todayObfsBytes,
+                                    appUsageList = appUsageList,
+                                    hasUsagePermission = hasUsagePermission,
+                                    onPowerClick = { requestStartOrStopTunnel() },
+                                    onRefreshUsage = vm::refreshDataUsageStats,
+                                    onToggleBypassApp = vm::toggleBypassAppFromDashboard,
+                                    onToggleTlsFrag = vm::toggleTlsFragmentation,
+                                    onToggleTgHybrid = vm::toggleTgHybrid,
+                                    onToggleTgHybridAllTraffic = vm::toggleTgHybridAllTraffic,
+                                    onToggleCleanIp = vm::toggleCleanIpBinding,
+                                    onToggleVpnMode = vm::toggleVpnMode,
+                                    onNavigateToServers = { currentTab = AppTab.SERVERS },
+                                    onNavigateToSettings = { currentTab = AppTab.GUIDE },
+                                    onShowMessage = { vm.showMessage(it) },
+                                    modifier = contentModifier
+                                )
+                            }
 
-                            AppTab.SERVERS -> ServersScreen(
-                                servers = servers,
-                                subscriptions = vm.subscriptions.collectAsStateWithLifecycle().value,
-                                updatingSubscriptionId = vm.updatingSubscriptionId.collectAsStateWithLifecycle().value,
-                                onAddSubscription = vm::addSubscription,
-                                onUpdateSubscription = vm::updateSubscription,
-                                onEditSubscription = vm::editSubscription,
-                                onDeleteSubscription = vm::deleteSubscription,
-                                onTestSubscription = vm::testSubscriptionServers,
-                                cleanIps = cleanIps,
-                                settings = settings,
-                                defaultSecret = secretKey,
-                                scanProgress = scanProgress,
-                                isTestingPool = isTestingPool,
-                                onLoadBalanceChange = vm::updateLoadBalanceMode,
-                                onAddOrUpdateServer = vm::addOrUpdateServer,
-                                onImportConfig = vm::importShareConfig,
-                                onGenerate20Vless = { vm.generate26CustomCfConfigs() },
-                                onTestVlessRealDelay = vm::testAllVlessRealDelay,
-                                onDeleteInvalidVless = vm::deleteInvalidVlessServers,
-                                onTestAndCleanVless = vm::testAndCleanVlessServers,
-                                onToggleParallel = vm::toggleServerParallel,
-                                onPingServer = vm::pingSingleServer,
-                                onTestAllServers = vm::testAllServers,
-                                onTestGroup = vm::testServersOfType,
-                                onDeleteServer = vm::deleteServer,
-                                dnsResults = vm.dnsTestResults.collectAsStateWithLifecycle().value,
-                                isTestingDns = vm.isTestingDns.collectAsStateWithLifecycle().value,
-                                onTestDnsResolvers = vm::testDnsResolvers,
-                                onExportBundle = vm::exportAllBundle,
-                                onTestTelegramHttp = vm::testTelegramHttp,
-                                onStartCleanIpScan = vm::startCleanIpScan,
-                                onStopCleanIpScan = vm::stopCleanIpScan,
-                                onApplyCleanIp = vm::applyCleanIp,
-                                onSetProxyIp = vm::setProxyIp,
-                                onShowMessage = { vm.showMessage(it) },
-                                modifier = contentModifier
-                            )
+                            AppTab.SERVERS -> {
+                                val servers by vm.servers.collectAsStateWithLifecycle()
+                                val subscriptions by vm.subscriptions.collectAsStateWithLifecycle()
+                                val updatingSubscriptionId by vm.updatingSubscriptionId.collectAsStateWithLifecycle()
+                                val cleanIps by vm.cleanIps.collectAsStateWithLifecycle()
+                                val secretKey by vm.generatedSecret.collectAsStateWithLifecycle()
+                                val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
+                                val isTestingPool by vm.isTestingPool.collectAsStateWithLifecycle()
+                                val dnsResults by vm.dnsTestResults.collectAsStateWithLifecycle()
+                                val isTestingDns by vm.isTestingDns.collectAsStateWithLifecycle()
+                                ServersScreen(
+                                    servers = servers,
+                                    subscriptions = subscriptions,
+                                    updatingSubscriptionId = updatingSubscriptionId,
+                                    onAddSubscription = vm::addSubscription,
+                                    onUpdateSubscription = vm::updateSubscription,
+                                    onEditSubscription = vm::editSubscription,
+                                    onDeleteSubscription = vm::deleteSubscription,
+                                    onTestSubscription = vm::testSubscriptionServers,
+                                    cleanIps = cleanIps,
+                                    settings = settings,
+                                    defaultSecret = secretKey,
+                                    scanProgress = scanProgress,
+                                    isTestingPool = isTestingPool,
+                                    onLoadBalanceChange = vm::updateLoadBalanceMode,
+                                    onAddOrUpdateServer = vm::addOrUpdateServer,
+                                    onImportConfig = vm::importShareConfig,
+                                    onGenerate20Vless = { vm.generate26CustomCfConfigs() },
+                                    onTestVlessRealDelay = vm::testAllVlessRealDelay,
+                                    onDeleteInvalidVless = vm::deleteInvalidVlessServers,
+                                    onTestAndCleanVless = vm::testAndCleanVlessServers,
+                                    onToggleParallel = vm::toggleServerParallel,
+                                    onPingServer = vm::pingSingleServer,
+                                    onTestAllServers = vm::testAllServers,
+                                    onTestGroup = vm::testServersOfType,
+                                    onDeleteServer = vm::deleteServer,
+                                    dnsResults = dnsResults,
+                                    isTestingDns = isTestingDns,
+                                    onTestDnsResolvers = vm::testDnsResolvers,
+                                    onExportBundle = vm::exportAllBundle,
+                                    onTestTelegramHttp = vm::testTelegramHttp,
+                                    onStartCleanIpScan = vm::startCleanIpScan,
+                                    onStopCleanIpScan = vm::stopCleanIpScan,
+                                    onApplyCleanIp = vm::applyCleanIp,
+                                    onSetProxyIp = vm::setProxyIp,
+                                    onShowMessage = { vm.showMessage(it) },
+                                    modifier = contentModifier
+                                )
+                            }
 
                             AppTab.GUIDE -> if (showReportsInGuide) {
+                                val reports by vm.reports.collectAsStateWithLifecycle()
+                                val logs by vm.logs.collectAsStateWithLifecycle()
+                                val isLogsPaused by vm.isLogsPaused.collectAsStateWithLifecycle()
                                 Column(modifier = contentModifier.fillMaxSize()) {
                                     Row(
                                         modifier = Modifier
@@ -516,48 +539,58 @@ fun ScriptTunnelApp(
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
-                            } else ScriptsGuideScreen(
-                                secretKey = secretKey,
-                                onRegenerateSecret = vm::regenerateSecretKey,
-                                cfDeployState = cfDeployState,
-                                savedCfTokens = savedCfTokens,
-                                onSaveCfToken = vm::saveCfApiToken,
-                                onDeleteCfToken = vm::deleteCfApiToken,
-                                onDeployCloudflareWorker = vm::deployCloudflareWorker,
-                                onDeployAntiDpiWorker = vm::deployAntiDpiXrayWorker,
-                                darkTheme = settings.darkTheme,
-                                onToggleDarkTheme = vm::toggleDarkTheme,
-                                cleanIps = cleanIps,
-                                settings = settings,
-                                scanProgress = scanProgress,
-                                dnsResults = vm.dnsTestResults.collectAsStateWithLifecycle().value,
-                                isTestingDns = vm.isTestingDns.collectAsStateWithLifecycle().value,
-                                onTestDnsResolvers = vm::testDnsResolvers,
-                                onStartCleanIpScan = vm::startCleanIpScan,
-                                onStopCleanIpScan = vm::stopCleanIpScan,
-                                onApplyCleanIp = vm::applyCleanIp,
-                                onSetProxyIp = vm::setProxyIp,
-                                onToggleKeepAlive = vm::toggleAdaptiveKeepAlive,
-                                onToggleWgPortRoam = vm::toggleWgPortRoam,
-                                onToggleTlsFrag = vm::toggleTlsFragmentation,
-                                onUpdateFragmentConfig = vm::updateFragmentConfig,
-                                onToggleXrayMux = vm::toggleXrayMux,
-                                onUpdateMuxConfig = vm::updateMuxConfig,
-                                onUpdateDnsttConfig = vm::updateDnsttConfig,
-                                onToggleXrayFakeDns = vm::toggleXrayFakeDns,
-                                onToggleXrayAutoSwitch = vm::toggleXrayAutoSwitch,
-                                onToggleSubAutoUpdate = vm::setSubscriptionAutoUpdate,
-                                onSetSubIntervalHours = vm::setSubscriptionIntervalHours,
-                                onToggleSubUpdateOnStart = vm::setSubscriptionUpdateOnStart,
-                                onTogglePerAppProxy = vm::togglePerAppProxy,
-                                onSetPerAppBypassMode = vm::setPerAppBypassMode,
-                                onTogglePerAppPackage = vm::togglePerAppPackage,
-                                onClearPerAppPackages = vm::clearPerAppPackages,
-                                onOpenReports = { showReportsInGuide = true },
-                                logsCount = logs.size,
-                                onShowMessage = { vm.showMessage(it) },
-                                modifier = contentModifier
-                            )
+                            } else {
+                                val secretKey by vm.generatedSecret.collectAsStateWithLifecycle()
+                                val cfDeployState by vm.cfDeployState.collectAsStateWithLifecycle()
+                                val savedCfTokens by vm.savedCfTokens.collectAsStateWithLifecycle()
+                                val cleanIps by vm.cleanIps.collectAsStateWithLifecycle()
+                                val scanProgress by vm.scanProgress.collectAsStateWithLifecycle()
+                                val dnsResults by vm.dnsTestResults.collectAsStateWithLifecycle()
+                                val isTestingDns by vm.isTestingDns.collectAsStateWithLifecycle()
+                                val logs by vm.logs.collectAsStateWithLifecycle()
+                                ScriptsGuideScreen(
+                                    secretKey = secretKey,
+                                    onRegenerateSecret = vm::regenerateSecretKey,
+                                    cfDeployState = cfDeployState,
+                                    savedCfTokens = savedCfTokens,
+                                    onSaveCfToken = vm::saveCfApiToken,
+                                    onDeleteCfToken = vm::deleteCfApiToken,
+                                    onDeployCloudflareWorker = vm::deployCloudflareWorker,
+                                    onDeployAntiDpiWorker = vm::deployAntiDpiXrayWorker,
+                                    darkTheme = settings.darkTheme,
+                                    onToggleDarkTheme = vm::toggleDarkTheme,
+                                    cleanIps = cleanIps,
+                                    settings = settings,
+                                    scanProgress = scanProgress,
+                                    dnsResults = dnsResults,
+                                    isTestingDns = isTestingDns,
+                                    onTestDnsResolvers = vm::testDnsResolvers,
+                                    onStartCleanIpScan = vm::startCleanIpScan,
+                                    onStopCleanIpScan = vm::stopCleanIpScan,
+                                    onApplyCleanIp = vm::applyCleanIp,
+                                    onSetProxyIp = vm::setProxyIp,
+                                    onToggleKeepAlive = vm::toggleAdaptiveKeepAlive,
+                                    onToggleWgPortRoam = vm::toggleWgPortRoam,
+                                    onToggleTlsFrag = vm::toggleTlsFragmentation,
+                                    onUpdateFragmentConfig = vm::updateFragmentConfig,
+                                    onToggleXrayMux = vm::toggleXrayMux,
+                                    onUpdateMuxConfig = vm::updateMuxConfig,
+                                    onUpdateDnsttConfig = vm::updateDnsttConfig,
+                                    onToggleXrayFakeDns = vm::toggleXrayFakeDns,
+                                    onToggleXrayAutoSwitch = vm::toggleXrayAutoSwitch,
+                                    onToggleSubAutoUpdate = vm::setSubscriptionAutoUpdate,
+                                    onSetSubIntervalHours = vm::setSubscriptionIntervalHours,
+                                    onToggleSubUpdateOnStart = vm::setSubscriptionUpdateOnStart,
+                                    onTogglePerAppProxy = vm::togglePerAppProxy,
+                                    onSetPerAppBypassMode = vm::setPerAppBypassMode,
+                                    onTogglePerAppPackage = vm::togglePerAppPackage,
+                                    onClearPerAppPackages = vm::clearPerAppPackages,
+                                    onOpenReports = { showReportsInGuide = true },
+                                    logsCount = logs.size,
+                                    onShowMessage = { vm.showMessage(it) },
+                                    modifier = contentModifier
+                                )
+                            }
                         }
                         }
                     }

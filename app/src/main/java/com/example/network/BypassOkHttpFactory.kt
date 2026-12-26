@@ -102,6 +102,8 @@ object BypassOkHttpFactory {
     fun trimIdleConnections() {
         clientCache.values.forEach { c -> runCatching { c.connectionPool.evictAll() } }
         if (loggedDnsBindings.size > 128) loggedDnsBindings.clear()
+        if (loggedGoogleFallbacks.size > 128) loggedGoogleFallbacks.clear()
+        sharedCookieJar.pruneExpired()
     }
 
     /** IPv4 first: many cellular networks resolve AAAA for Google but have no IPv6 route (362 failed connects in one log). */
@@ -255,10 +257,27 @@ object BypassOkHttpFactory {
     }
 
     private class InMemoryCookieJar : CookieJar {
+        private val maxHosts = 128
         private val store = ConcurrentHashMap<String, List<Cookie>>()
+
+        fun pruneExpired() {
+            val now = System.currentTimeMillis()
+            val it = store.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                val valid = e.value.filter { c -> c.expiresAt > now }
+                if (valid.isEmpty()) it.remove() else if (valid.size != e.value.size) e.setValue(valid)
+            }
+            if (store.size > maxHosts) {
+                store.clear()
+            }
+        }
 
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
             if (cookies.isEmpty()) return
+            if (store.size >= maxHosts && !store.containsKey(url.host)) {
+                pruneExpired()
+            }
             val existing = store[url.host].orEmpty().toMutableList()
             cookies.forEach { incoming ->
                 existing.removeAll { it.name == incoming.name }

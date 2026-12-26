@@ -426,7 +426,7 @@ object VlessProcessManager {
             return false
         }
         return runCatching {
-            val extraArgs = mutableListOf("-gc-percent", "50", "-mem-limit-mb", "64")
+            val extraArgs = mutableListOf("-gc-percent", "40", "-mem-limit-mb", "48")
             if (enableFragment) {
                 if (fragmentPackets.isNotBlank()) { extraArgs.add("-frag-packets"); extraArgs.add(fragmentPackets.trim()) }
                 if (fragmentLength.isNotBlank()) { extraArgs.add("-frag-length"); extraArgs.add(fragmentLength.trim()) }

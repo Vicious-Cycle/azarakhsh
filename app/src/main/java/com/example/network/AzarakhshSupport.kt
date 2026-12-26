@@ -96,7 +96,7 @@ object AzarakhshProcessManager {
         return runCatching {
             val pb = ProcessBuilder(
                 bin.absolutePath, "-mode", "client", "-config", file.absolutePath,
-                "-gc-percent", "50", "-mem-limit-mb", "64"
+                "-gc-percent", "40", "-mem-limit-mb", "48"
             )
                 .redirectErrorStream(true)
             val proc = pb.start()

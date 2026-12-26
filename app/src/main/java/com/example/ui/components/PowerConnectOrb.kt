@@ -239,28 +239,30 @@ fun PowerConnectOrb(
         }
     }
 
-    // ----- continuous animations -----
-    val inf = rememberInfiniteTransition(label = "azOrb")
-    val spinSlow = inf.animateFloat(
+    // ----- continuous animations (only allocated when active so idle costs zero CPU/frames) -----
+    val isActiveVisual = isConnected || isBusy || isError
+    val zeroState = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val inf = if (isActiveVisual) rememberInfiniteTransition(label = "azOrb") else null
+    val spinSlow = inf?.animateFloat(
         0f, 360f,
         infiniteRepeatable(tween(9000, easing = LinearEasing), RepeatMode.Restart),
         label = "spinSlow"
-    )
-    val spinFast = inf.animateFloat(
+    ) ?: zeroState
+    val spinFast = inf?.animateFloat(
         0f, 360f,
         infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart),
         label = "spinFast"
-    )
-    val wave = inf.animateFloat(
+    ) ?: zeroState
+    val wave = inf?.animateFloat(
         0f, 1f,
         infiniteRepeatable(tween(3000, easing = LinearEasing), RepeatMode.Restart),
         label = "wave"
-    )
-    val pulse = inf.animateFloat(
+    ) ?: zeroState
+    val pulse = inf?.animateFloat(
         0f, 1f,
         infiniteRepeatable(tween(450, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "pulse"
-    )
+    ) ?: zeroState
 
     val density = LocalDensity.current.density
 

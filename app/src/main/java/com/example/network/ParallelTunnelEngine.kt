@@ -65,6 +65,25 @@ class ParallelTunnelEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val roundRobinIndex = AtomicInteger(0)
     private val dnsCache = ConcurrentHashMap<String, Pair<Long, ByteArray>>()
+    private val maxDnsCacheEntries = 512
+
+    private fun putDnsCache(key: String, wire: ByteArray) {
+        val now = System.currentTimeMillis()
+        if (dnsCache.size >= maxDnsCacheEntries) {
+            val cutoff = now - 1_800_000L
+            dnsCache.entries.removeIf { it.value.first < cutoff }
+            if (dnsCache.size >= maxDnsCacheEntries) {
+                val it = dnsCache.keys.iterator()
+                var drop = 0
+                while (it.hasNext() && drop < maxDnsCacheEntries / 4) {
+                    it.next()
+                    it.remove()
+                    drop++
+                }
+            }
+        }
+        dnsCache[key] = now to wire.copyOf()
+    }
 
     private val intervalDownBytes = AtomicLong(0L)
     private val intervalUpBytes = AtomicLong(0L)
@@ -1382,7 +1401,7 @@ class ParallelTunnelEngine {
         if (VlessProcessManager.isRunning() || WgProcessManager.isRunning()) {
             val viaGo = goRouter.resolveDoh(dnsQueryWire)
             if (viaGo != null && !containsPoisonedIranIp(viaGo)) {
-                dnsCache[cacheKey] = System.currentTimeMillis() to viaGo.copyOf()
+                putDnsCache(cacheKey, viaGo)
                 com.example.core.logging.TunnelStats.inc("dns.ok")
                 return@withContext viaGo
             }
@@ -1391,7 +1410,7 @@ class ParallelTunnelEngine {
         if (VlessProcessManager.isRunning() || WgProcessManager.isRunning()) {
             val viaXray = VlessDns.query(dnsQueryWire)
             if (viaXray != null) {
-                dnsCache[cacheKey] = System.currentTimeMillis() to viaXray.copyOf()
+                putDnsCache(cacheKey, viaXray)
                 com.example.core.logging.TunnelStats.inc("dns.ok")
                 return@withContext viaXray
             }
@@ -1433,7 +1452,7 @@ class ParallelTunnelEngine {
                             val ans = Base64.decode(parsed.getString("dnsB64"), Base64.DEFAULT)
                             if (!containsPoisonedIranIp(ans)) {
                                 recordTraffic(env.length.toLong(), ans.size.toLong())
-                                dnsCache[cacheKey] = System.currentTimeMillis() to ans.copyOf()
+                                putDnsCache(cacheKey, ans)
                                 com.example.core.logging.TunnelStats.inc("dns.ok")
                                 return@withContext ans
                             }
@@ -1454,7 +1473,7 @@ class ParallelTunnelEngine {
             val viaDnstt = DnsttProcessManager.dohQuery(dnsQueryWire)
             if (viaDnstt != null && !containsPoisonedIranIp(viaDnstt)) {
                 recordTraffic(dnsQueryWire.size.toLong(), viaDnstt.size.toLong())
-                dnsCache[cacheKey] = System.currentTimeMillis() to viaDnstt.copyOf()
+                putDnsCache(cacheKey, viaDnstt)
                 com.example.core.logging.TunnelStats.inc("dns.ok")
                 return@withContext viaDnstt
             }
@@ -1498,7 +1517,7 @@ class ParallelTunnelEngine {
 
             if (ans != null && ans.size >= 12 && !containsPoisonedIranIp(ans)) {
                 recordTraffic(dnsQueryWire.size.toLong(), ans.size.toLong())
-                dnsCache[cacheKey] = System.currentTimeMillis() to ans.copyOf()
+                putDnsCache(cacheKey, ans)
                 com.example.core.logging.TunnelStats.inc("dns.ok")
                 return@withContext ans
             }
@@ -1507,7 +1526,7 @@ class ParallelTunnelEngine {
         // 3. Last resort: UDP 8.8.8.8:53 (rejecting 10.10.34.* poisoned responses)
         val udpAns = resolveUdpDnsFallback(dnsQueryWire, "8.8.8.8")
         if (udpAns != null) {
-            dnsCache[cacheKey] = System.currentTimeMillis() to udpAns.copyOf()
+            putDnsCache(cacheKey, udpAns)
         }
         return@withContext udpAns
     }

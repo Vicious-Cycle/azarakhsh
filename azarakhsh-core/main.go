@@ -284,9 +284,6 @@ func main() {
 	}
 
 	if *mode == "vless" {
-		if os.Getenv("GOGC") == "" && *gcPercent == 100 {
-			debug.SetGCPercent(60)
-		}
 		vless.InstallAndroidResolver()
 		effectiveSocks := *socksAddr
 		if effectiveSocks == "" {
@@ -296,40 +293,31 @@ func main() {
 			}
 			effectiveSocks = a
 		}
-		var pool []vless.PoolEntry
-		if *vlessPool != "" {
-			if rawPool, perr := os.ReadFile(*vlessPool); perr == nil {
-				_ = json.Unmarshal(rawPool, &pool)
-			}
-		}
-		if len(pool) == 0 {
-			pool = []vless.PoolEntry{{URL: *vlessLink, Clean: *cleanIP}}
-		}
-		inst, info, err := vless.StartXrayPoolWithRuntime(pool, effectiveSocks, vless.XrayRuntimeOptions{
-			Fragment: vless.FragmentConfig{
-				Enabled:  *frag,
-				Packets:  *fragPackets,
-				Length:   *fragLength,
-				Interval: *fragInterval,
-				MaxSplit: *fragMaxSplit,
-			},
-			Mux: vless.MuxConfig{
-				Enabled:         *xrayMux,
-				Concurrency:     *xrayMuxConc,
-				XudpConcurrency: *xrayMuxXudp,
-				XudpProxyUDP443: *xrayMuxUdp443,
-			},
-			FakeDNS:  *xrayFakeDns,
-			LogLevel: *xrayLogLevel,
-		})
+		_ = vlessPool
+		_ = xrayMux
+		_ = xrayMuxConc
+		_ = xrayMuxXudp
+		_ = xrayMuxUdp443
+		_ = xrayFakeDns
+		_ = xrayLogLevel
+		link, err := vless.ParseLink(strings.TrimSpace(*vlessLink))
 		if err != nil {
-			log.Fatalf("vless xray start: %v", err)
+			log.Fatalf("vless parse link: %v", err)
 		}
-		defer inst.Close()
+		dialer := &vless.Dialer{
+			Link:      link,
+			CleanAddr: strings.TrimSpace(*cleanIP),
+			Fragment:  *frag,
+			Prewarm:   true,
+		}
+		srv := socks.NewVlessServer(effectiveSocks, dialer)
+		if err := srv.Start(); err != nil {
+			log.Fatalf("vless socks5 start: %v", err)
+		}
+		defer srv.Close()
 		startControlAPI(*apiAddr, rt, nil)
-		log.Printf("vless xray(%s) ready: socks=%s proto=%s server=%s:%d net=%s sec=%s frag=%v(%s/%s/%s) mux=%v log=%s",
-			info.Version, effectiveSocks, info.Protocol, info.Host, info.Port, info.Network, info.Security,
-			*frag, *fragPackets, *fragLength, *fragInterval, *xrayMux, *xrayLogLevel)
+		log.Printf("vless-lite ready: socks=%s server=%s:%d net=%s sec=%s frag=%v",
+			effectiveSocks, link.Host, link.Port, link.Network, link.Security, *frag)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig

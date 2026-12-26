@@ -101,6 +101,12 @@ fun RealTimeSpeedChart(
                 samples.maxOfOrNull { max(it.downloadKbps, it.uploadKbps) } ?: 10f
             ) * 1.15f
 
+            val dashEffect = androidx.compose.runtime.remember {
+                PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+            }
+            val linePath = androidx.compose.runtime.remember { Path() }
+            val fillPath = androidx.compose.runtime.remember { Path() }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -109,32 +115,38 @@ fun RealTimeSpeedChart(
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
-                    val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
-                    listOf(0.25f, 0.5f, 0.75f, 1f).forEach { frac ->
-                        val y = h * frac
+                    val gridStroke = 1.dp.toPx()
+                    for (i in 1..4) {
+                        val y = h * (i * 0.25f)
                         drawLine(
                             color = surfaceBorder.copy(alpha = 0.55f),
                             start = Offset(0f, y),
                             end = Offset(w, y),
-                            strokeWidth = 1.dp.toPx(),
-                            pathEffect = dash
+                            strokeWidth = gridStroke,
+                            pathEffect = dashEffect
                         )
                     }
 
                     if (samples.size >= 2) {
-                        drawSmoothSeries(
-                            values = samples.map { it.downloadKbps },
+                        drawSmoothSeriesIndexed(
+                            samples = samples,
+                            isDownload = true,
                             maxVal = maxVal,
                             strokeColor = CyanSecondary,
                             w = w,
-                            h = h
+                            h = h,
+                            linePath = linePath,
+                            fillPath = fillPath
                         )
-                        drawSmoothSeries(
-                            values = samples.map { it.uploadKbps },
+                        drawSmoothSeriesIndexed(
+                            samples = samples,
+                            isDownload = false,
                             maxVal = maxVal,
                             strokeColor = EmeraldPrimary,
                             w = w,
-                            h = h
+                            h = h,
+                            linePath = linePath,
+                            fillPath = fillPath
                         )
                     }
                 }
@@ -152,37 +164,46 @@ fun RealTimeSpeedChart(
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSmoothSeries(
-    values: List<Float>,
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSmoothSeriesIndexed(
+    samples: List<SpeedSample>,
+    isDownload: Boolean,
     maxVal: Float,
     strokeColor: Color,
     w: Float,
-    h: Float
+    h: Float,
+    linePath: Path,
+    fillPath: Path
 ) {
-    if (values.size < 2) return
-    val stepX = w / (values.size - 1).coerceAtLeast(1)
-    val points = values.mapIndexed { idx, v ->
-        val x = idx * stepX
-        val y = h - ((v / maxVal).coerceIn(0f, 1f) * (h - 6.dp.toPx())) - 3.dp.toPx()
-        Offset(x, y)
+    val n = samples.size
+    if (n < 2) return
+    val padY = 3.dp.toPx()
+    val usableH = (h - 6.dp.toPx()).coerceAtLeast(1f)
+    val stepX = w / (n - 1).coerceAtLeast(1)
+
+    fun yAt(i: Int): Float {
+        val v = if (isDownload) samples[i].downloadKbps else samples[i].uploadKbps
+        return h - ((v / maxVal).coerceIn(0f, 1f) * usableH) - padY
     }
 
-    val linePath = Path().apply {
-        moveTo(points.first().x, points.first().y)
-        for (i in 0 until points.size - 1) {
-            val p0 = points[i]
-            val p1 = points[i + 1]
-            val cx = (p0.x + p1.x) / 2f
-            cubicTo(cx, p0.y, cx, p1.y, p1.x, p1.y)
-        }
+    linePath.reset()
+    val firstY = yAt(0)
+    linePath.moveTo(0f, firstY)
+    var prevX = 0f
+    var prevY = firstY
+    for (i in 1 until n) {
+        val x = i * stepX
+        val y = yAt(i)
+        val cx = (prevX + x) * 0.5f
+        linePath.cubicTo(cx, prevY, cx, y, x, y)
+        prevX = x
+        prevY = y
     }
 
-    val fillPath = Path().apply {
-        addPath(linePath)
-        lineTo(points.last().x, h)
-        lineTo(points.first().x, h)
-        close()
-    }
+    fillPath.reset()
+    fillPath.addPath(linePath)
+    fillPath.lineTo(prevX, h)
+    fillPath.lineTo(0f, h)
+    fillPath.close()
 
     drawPath(
         path = fillPath,

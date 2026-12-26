@@ -60,6 +60,7 @@ data class CfDeployUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
+    @Volatile var isUiActive: Boolean = true
     private val container = AppContainer.get(application)
     private val repository = container.tunnelRepository
     private val settingsRepo = container.settingsRepository
@@ -214,6 +215,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var lastObfs = 0L
             var lastFallbackTotal = 0L
             while (isActive) {
+                if (!isUiActive) {
+                    delay(5_000L)
+                    continue
+                }
                 if (telemetry.value.connectionState == TunnelConnectionState.CONNECTED) {
                     val snap = DataUsageMonitor.fetchWgUsage(10813)
                     if (snap != null && snap.running) {
@@ -240,7 +245,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _todayObfsBytes.value = tObfs
                         }
                     }
-                    delay(1_500L)
+                    delay(2_500L)
                 } else {
                     if (_wgUsage.value.running) {
                         _wgUsage.value = WgUsageSnapshot()
@@ -248,7 +253,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastWire = 0L
                     lastObfs = 0L
                     lastFallbackTotal = 0L
-                    delay(2_500L)
+                    delay(5_000L)
                 }
             }
         }

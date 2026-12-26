@@ -1,4 +1,4 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+// import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import java.net.URI
 import java.util.zip.ZipFile
 
@@ -6,7 +6,7 @@ plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
-  alias(libs.plugins.google.services)
+  // alias(libs.plugins.google.services) // unused: all Firebase deps are commented out
 }
 
 android {
@@ -57,7 +57,7 @@ android {
       isEnable = true
       reset()
       include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
-      isUniversalApk = true
+      isUniversalApk = false // install per-ABI APK (e.g., arm64-v8a) for much smaller size
     }
   }
 
@@ -108,7 +108,7 @@ android {
   }
 }
 
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+// googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
