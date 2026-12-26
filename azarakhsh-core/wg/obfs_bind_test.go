@@ -99,12 +99,12 @@ func TestIPCString(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"endpoint=127.0.0.1:51820", "persistent_keepalive_interval=15", "allowed_ip=0.0.0.0/0"} {
+	for _, want := range []string{"endpoint=127.0.0.1:51820", "persistent_keepalive_interval=25", "allowed_ip=0.0.0.0/0"} {
 		if !strings.Contains(ipc, want) {
 			t.Fatalf("ipc is missing %q:\n%s", want, ipc)
 		}
 	}
-	if cfg.MTU() != 1380 {
+	if cfg.MTU() != 1280 {
 		t.Fatalf("default mtu = %d", cfg.MTU())
 	}
 }
