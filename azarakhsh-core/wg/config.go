@@ -180,12 +180,15 @@ func (c *Config) AllEndpoints() []string {
 
 func (c *Config) MTU() int {
 	if m, err := strconv.Atoi(c.ifaceParams["mtu"]); err == nil && m >= 576 && m <= 65535 {
+		if c.ObfsKey() != "" && m > 1320 {
+			return 1320
+		}
 		return m
 	}
 	if c.ObfsKey() != "" {
-		return 1360
+		return 1240
 	}
-	return 1380
+	return 1280
 }
 
 // IPCString builds the UAPI configuration string for wireguard-go device.IpcSet.
@@ -218,7 +221,7 @@ func (c *Config) IPCString() (string, error) {
 		fmt.Fprintf(&b, "endpoint=%s\n", ua.String())
 	}
 
-	ka := 15
+	ka := 25
 	if v, err := strconv.Atoi(c.peerParams["persistentkeepalive"]); err == nil && v >= 0 {
 		ka = v
 	}

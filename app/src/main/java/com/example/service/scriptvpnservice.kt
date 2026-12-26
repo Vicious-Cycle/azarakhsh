@@ -395,12 +395,11 @@ class ScriptVpnService : VpnService() {
             .retryOnConnectionFailure(false)
             .followRedirects(false)
             .build()
-        val targets = listOf("https://www.google.com/generate_204", "https://www.wikipedia.org/")
+        val targets = listOf("https://www.google.com/generate_204", "https://cp.cloudflare.com/generate_204")
         for (u in targets) {
             val ok = runCatching {
                 client.newCall(okhttp3.Request.Builder().url(u).header("Cache-Control", "no-cache").build()).execute().use { r ->
-                    val bytes = r.body?.bytes()?.size ?: 0
-                    (r.code == 204) || (r.code in 200..399 && bytes >= 2048)
+                    (r.code == 204) || (r.code in 200..399)
                 }
             }.getOrDefault(false)
             if (ok) return true
@@ -510,7 +509,7 @@ class ScriptVpnService : VpnService() {
                     TunnelStats.inc("probe.ok")
                     failStreak = 0
                     wrapped = 0
-                    delay(25_000L)
+                    delay(60_000L)
                     continue
                 }
                 failStreak++
@@ -852,7 +851,7 @@ class ScriptVpnService : VpnService() {
                     client = null
                     clientPort = -1
                 }
-                delay(if (port > 0) 5_000L else 3_000L)
+                delay(if (port > 0) 20_000L else 5_000L)
             }
             client?.connectionPool?.evictAll()
         }
@@ -876,8 +875,8 @@ class ScriptVpnService : VpnService() {
             readSystemThermalStatus()?.let { engine.updateSystemThermalStatus(it) }
             val periodS = 15
             while (isActive) {
-                repeat(3) {
-                    delay(5000L)
+                repeat(15) { tickIdx ->
+                    delay(1000L)
                     if (socksServer == null && com.example.network.HevTunManager.isRunning()) {
                         val st = com.example.network.HevTunManager.stats()
                         val dUp = (st.txBytes - prevHevTx).coerceAtLeast(0L)
@@ -886,8 +885,10 @@ class ScriptVpnService : VpnService() {
                         prevHevRx = st.rxBytes
                         if (dUp > 0L || dDown > 0L) engine.recordTraffic(upBytes = dUp, downBytes = dDown)
                     }
-                    readBattery()?.let { engine.updateThermalReading(it.tempC, it.charging) }
-                    readSystemThermalStatus()?.let { engine.updateSystemThermalStatus(it) }
+                    if (tickIdx % 5 == 0) {
+                        readBattery()?.let { engine.updateThermalReading(it.tempC, it.charging) }
+                        readSystemThermalStatus()?.let { engine.updateSystemThermalStatus(it) }
+                    }
                 }
                 val cur = keys.associateWith { TunnelStats.get(it) }
                 val p0 = prev   // snapshot: "prev = cur" below must not zero the deltas used by the log line

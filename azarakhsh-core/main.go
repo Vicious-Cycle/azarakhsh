@@ -262,7 +262,7 @@ func main() {
 		vless.InstallAndroidResolver()
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		startControlAPI(*apiAddr, rt, nil)
+		startControlAPI(*apiAddr, rt, wg.RegisterUsageHTTP)
 		if err := wg.Run(ctx, *wgConf, *socksAddr, *wgRoam, *wgObfs, *wgVerbose, *wgStats, *wgWatchdog); err != nil {
 			log.Fatalf("wg mode: %v", err)
 		}

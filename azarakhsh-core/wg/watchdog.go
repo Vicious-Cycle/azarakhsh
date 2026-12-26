@@ -44,7 +44,7 @@ const (
 	wdSpeedMinTx   = 6 * 1024  // >= 6 KB TX in 12s window
 	wdSpeedGap     = 20 * time.Second
 	wdHeavyTxBytes = 100 * 1024 // 100 KB TX in 20s with < 2 KB RX
-	wdHeavyRxFloor = 2 * 1024
+	wdHeavyRxFloor = 1024
 )
 
 // Delay from the start of a connect attempt to each next kick. A healthy

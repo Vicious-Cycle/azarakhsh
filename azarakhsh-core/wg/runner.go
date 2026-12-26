@@ -67,10 +67,12 @@ func Run(ctx context.Context, configPath, socksAddr string, roamInterval time.Du
 	} else if obfsEnabled {
 		mode = "decoy"
 	}
-	var tm *telemetry
+	tm := newTelemetry(mode)
+	bind.tm = tm
+	usage := newUsageTracker()
+	setLiveUsage(usage, tm)
+	defer setLiveUsage(nil, nil)
 	if statEvery > 0 {
-		tm = newTelemetry(mode)
-		bind.tm = tm
 		ev("start", "mode=%s mtu=%d endpoint=%s keepalive=%s roam=%s", mode, mtu,
 			strings.TrimSpace(cfg.peerParams["endpoint"]), cfg.peerParams["persistentkeepalive"], roamInterval)
 	}
@@ -85,7 +87,7 @@ func Run(ctx context.Context, configPath, socksAddr string, roamInterval time.Du
 		return fmt.Errorf("Up: %w", err)
 	}
 	defer dev.Close()
-	if tm != nil {
+	if statEvery > 0 {
 		go tm.runReporter(ctx, statEvery, func() string {
 			out, _ := dev.IpcGet()
 			return out
@@ -144,5 +146,5 @@ func Run(ctx context.Context, configPath, socksAddr string, roamInterval time.Du
 	}
 
 	log.Printf("azx-wg listening SOCKS5 on %s (mtu=%d, obfs=%v, roam=%s)", socksAddr, mtu, obfsEnabled, roamInterval.String())
-	return serveSocks5(ctx, socksAddr, tnet.DialContext)
+	return serveSocks5(ctx, socksAddr, tnet.DialContext, usage)
 }

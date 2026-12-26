@@ -169,6 +169,11 @@ fun ScriptTunnelApp(
     val isMitmCaInstalled by vm.isMitmCaInstalled.collectAsStateWithLifecycle()
     val isProbing by vm.isProbing.collectAsStateWithLifecycle()
     val cfDeployState by vm.cfDeployState.collectAsStateWithLifecycle()
+    val wgUsage by vm.wgUsage.collectAsStateWithLifecycle()
+    val todayTunnelBytes by vm.todayTunnelBytes.collectAsStateWithLifecycle()
+    val todayObfsBytes by vm.todayObfsBytes.collectAsStateWithLifecycle()
+    val appUsageList by vm.appUsageList.collectAsStateWithLifecycle()
+    val hasUsagePermission by vm.hasUsagePermission.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(AppTab.CONNECT) }
     var showReportsInGuide by rememberSaveable { mutableStateOf(false) }
@@ -195,6 +200,7 @@ fun ScriptTunnelApp(
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 com.example.core.mitm.MitmCa.cancelCaGuideNotification(context)
                 vm.refreshMitmCaStatus()
+                vm.refreshDataUsageStats()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -421,7 +427,14 @@ fun ScriptTunnelApp(
                             AppTab.CONNECT -> DashboardScreen(
                                 telemetry = telemetry,
                                 settings = settings,
+                                wgUsage = wgUsage,
+                                todayTunnelBytes = todayTunnelBytes,
+                                todayObfsBytes = todayObfsBytes,
+                                appUsageList = appUsageList,
+                                hasUsagePermission = hasUsagePermission,
                                 onPowerClick = { requestStartOrStopTunnel() },
+                                onRefreshUsage = vm::refreshDataUsageStats,
+                                onToggleBypassApp = vm::toggleBypassAppFromDashboard,
                                 onToggleTlsFrag = vm::toggleTlsFragmentation,
                                 onToggleTgHybrid = vm::toggleTgHybrid,
                                 onToggleTgHybridAllTraffic = vm::toggleTgHybridAllTraffic,

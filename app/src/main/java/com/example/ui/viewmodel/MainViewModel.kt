@@ -25,8 +25,11 @@ import com.example.data.model.NetworkSyncStatus
 import com.example.data.model.TunnelConnectionState
 import com.example.data.model.TunnelProtocol
 import com.example.data.model.TunnelTelemetry
+import com.example.network.AppUsageItem
 import com.example.network.CleanIpScanner
+import com.example.network.DataUsageMonitor
 import com.example.network.ScanProgress
+import com.example.network.WgUsageSnapshot
 import com.example.service.ScriptVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -143,11 +146,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isMitmCaInstalled = MutableStateFlow(false)
     val isMitmCaInstalled: StateFlow<Boolean> = _isMitmCaInstalled.asStateFlow()
 
+    private val _wgUsage = MutableStateFlow(WgUsageSnapshot())
+    val wgUsage: StateFlow<WgUsageSnapshot> = _wgUsage.asStateFlow()
+
+    private val _todayTunnelBytes = MutableStateFlow(0L)
+    val todayTunnelBytes: StateFlow<Long> = _todayTunnelBytes.asStateFlow()
+
+    private val _todayObfsBytes = MutableStateFlow(0L)
+    val todayObfsBytes: StateFlow<Long> = _todayObfsBytes.asStateFlow()
+
+    private val _appUsageList = MutableStateFlow<List<AppUsageItem>>(emptyList())
+    val appUsageList: StateFlow<List<AppUsageItem>> = _appUsageList.asStateFlow()
+
+    private val _hasUsagePermission = MutableStateFlow(false)
+    val hasUsagePermission: StateFlow<Boolean> = _hasUsagePermission.asStateFlow()
+
     private var scanJob: Job? = null
     private var keepAliveProbeJob: Job? = null
 
+    fun refreshDataUsageStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            val (tTotal, tObfs) = DataUsageMonitor.readTodayTotals(ctx)
+            _todayTunnelBytes.value = tTotal
+            _todayObfsBytes.value = tObfs
+            val perm = DataUsageMonitor.hasUsageStatsPermission(ctx)
+            _hasUsagePermission.value = perm
+            if (perm) {
+                val cfg = settings.value
+                val bypassed = if (cfg.perAppProxyEnabled && cfg.perAppBypassMode) cfg.perAppPackages else emptySet()
+                _appUsageList.value = DataUsageMonitor.queryTodayAppUsage(ctx, bypassed, limit = 15)
+            } else {
+                _appUsageList.value = emptyList()
+            }
+        }
+    }
+
+    fun toggleBypassAppFromDashboard(packageName: String) {
+        viewModelScope.launch {
+            var nowBypassed = false
+            settingsRepo.updateSettings { cfg ->
+                val cur = cfg.perAppPackages.toMutableSet()
+                if (cfg.perAppProxyEnabled && cfg.perAppBypassMode && packageName in cur) {
+                    cur.remove(packageName)
+                    nowBypassed = false
+                    cfg.copy(perAppPackages = cur)
+                } else {
+                    cur.add(packageName)
+                    nowBypassed = true
+                    cfg.copy(perAppProxyEnabled = true, perAppBypassMode = true, perAppPackages = cur)
+                }
+            }
+            refreshDataUsageStats()
+            showMessage(
+                if (nowBypassed) "برنامه به لیست دور زدن VPN اضافه شد (برای اعمال، یک بار قطع و وصل کنید)"
+                else "برنامه دوباره وارد تونل VPN شد (برای اعمال، یک بار قطع و وصل کنید)"
+            )
+        }
+    }
+
     init {
         refreshMitmCaStatus()
+        refreshDataUsageStats()
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
+            var lastWire = 0L
+            var lastObfs = 0L
+            var lastFallbackTotal = 0L
+            while (isActive) {
+                if (telemetry.value.connectionState == TunnelConnectionState.CONNECTED) {
+                    val snap = DataUsageMonitor.fetchWgUsage(10813)
+                    if (snap != null && snap.running) {
+                        _wgUsage.value = snap
+                        val curWire = snap.totalWireBytes
+                        val curObfs = snap.obfsOverheadBytes
+                        val dWire = if (curWire >= lastWire) curWire - lastWire else curWire
+                        val dObfs = if (curObfs >= lastObfs) curObfs - lastObfs else curObfs
+                        lastWire = curWire
+                        lastObfs = curObfs
+                        if (dWire > 0L || dObfs > 0L) {
+                            val (tTotal, tObfs) = DataUsageMonitor.addTodayDelta(ctx, dWire, dObfs)
+                            _todayTunnelBytes.value = tTotal
+                            _todayObfsBytes.value = tObfs
+                        }
+                    } else {
+                        val t = telemetry.value
+                        val curTotal = t.totalDownloadBytes + t.totalUploadBytes
+                        val dTotal = if (curTotal >= lastFallbackTotal) curTotal - lastFallbackTotal else curTotal
+                        lastFallbackTotal = curTotal
+                        if (dTotal > 0L) {
+                            val (tTotal, tObfs) = DataUsageMonitor.addTodayDelta(ctx, dTotal, 0L)
+                            _todayTunnelBytes.value = tTotal
+                            _todayObfsBytes.value = tObfs
+                        }
+                    }
+                    delay(1_500L)
+                } else {
+                    if (_wgUsage.value.running) {
+                        _wgUsage.value = WgUsageSnapshot()
+                    }
+                    lastWire = 0L
+                    lastObfs = 0L
+                    lastFallbackTotal = 0L
+                    delay(2_500L)
+                }
+            }
+        }
         viewModelScope.launch {
             combine(servers, settings) { list, cfg -> list to cfg }
                 .collect { (list, cfg) ->
@@ -242,6 +346,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keepAliveProbeJob = viewModelScope.launch(Dispatchers.IO) {
             delay(1500L)
             while (isActive && telemetry.value.connectionState == TunnelConnectionState.CONNECTED) {
+                // WireGuard already has its own Go watchdog + service latency probe; skip redundant 12s 6-socket probing.
+                if (com.example.network.WgProcessManager.isRunning()) {
+                    delay(30_000L)
+                    continue
+                }
                 val cfg = settings.value
                 val activeNodes = servers.value.filter { it.isParallelActive }
                 if (activeNodes.isNotEmpty() && cfg.adaptiveKeepAlive) {

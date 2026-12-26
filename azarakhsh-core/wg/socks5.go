@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,7 +24,27 @@ func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
 	return io.CopyBuffer(dst, src, *bp)
 }
 
-func serveSocks5(ctx context.Context, listenAddr string, dial dialCtxFunc) error {
+type countingWriter struct {
+	w       io.Writer
+	usage   *usageTracker
+	dc      *atomic.Pointer[domainCounter]
+	isDown  bool
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	if n > 0 && cw.usage != nil {
+		dc := cw.dc.Load()
+		if cw.isDown {
+			cw.usage.addDown(dc, int64(n))
+		} else {
+			cw.usage.addUp(dc, int64(n))
+		}
+	}
+	return n, err
+}
+
+func serveSocks5(ctx context.Context, listenAddr string, dial dialCtxFunc, usage *usageTracker) error {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return err
@@ -40,11 +61,11 @@ func serveSocks5(ctx context.Context, listenAddr string, dial dialCtxFunc) error
 			}
 			return err
 		}
-		go handleSocks5Conn(ctx, c, dial)
+		go handleSocks5Conn(ctx, c, dial, usage)
 	}
 }
 
-func handleSocks5Conn(ctx context.Context, c net.Conn, dial dialCtxFunc) {
+func handleSocks5Conn(ctx context.Context, c net.Conn, dial dialCtxFunc, usage *usageTracker) {
 	defer c.Close()
 
 	// 1. Greeting: VER(1) NMETHODS(1) METHODS(N)
@@ -104,16 +125,54 @@ func handleSocks5Conn(ctx context.Context, c net.Conn, dial dialCtxFunc) {
 			_ = tc.SetReadBuffer(256 * 1024)
 			_ = tc.SetWriteBuffer(256 * 1024)
 		}
+		var dcPtr atomic.Pointer[domainCounter]
+		if usage != nil {
+			dcPtr.Store(usage.openConn(host))
+			defer func() {
+				usage.closeConn(dcPtr.Load())
+			}()
+		}
+		needSniff := usage != nil && net.ParseIP(host) != nil
+		upWriter := &countingWriter{w: remote, usage: usage, dc: &dcPtr, isDown: false}
+		downWriter := &countingWriter{w: c, usage: usage, dc: &dcPtr, isDown: true}
+
 		go func() {
 			defer wg.Done()
-			_, _ = copyPooled(remote, c)
+			if needSniff {
+				var peekBuf [2048]byte
+				rn, rerr := c.Read(peekBuf[:])
+				if rn > 0 {
+					if dom := sniffClientDomain(peekBuf[:rn]); dom != "" {
+						oldDC := dcPtr.Load()
+						newDC := usage.openConn(dom)
+						if dcPtr.CompareAndSwap(oldDC, newDC) {
+							usage.closeConn(oldDC)
+						} else {
+							usage.closeConn(newDC)
+						}
+					}
+					if _, werr := upWriter.Write(peekBuf[:rn]); werr != nil {
+						if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+							_ = cw.CloseWrite()
+						}
+						return
+					}
+				}
+				if rerr != nil {
+					if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+						_ = cw.CloseWrite()
+					}
+					return
+				}
+			}
+			_, _ = copyPooled(upWriter, c)
 			if cw, ok := remote.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = copyPooled(c, remote)
+			_, _ = copyPooled(downWriter, remote)
 			if cw, ok := c.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
 			}
@@ -121,7 +180,7 @@ func handleSocks5Conn(ctx context.Context, c net.Conn, dial dialCtxFunc) {
 		wg.Wait()
 
 	case 3: // UDP ASSOCIATE
-		handleSocks5UDP(ctx, c, dial)
+		handleSocks5UDP(ctx, c, dial, usage)
 
 	default:
 		_, _ = c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
@@ -186,7 +245,7 @@ func readSocksAddr(r io.Reader, atyp byte) (string, uint16, error) {
 // DNS/EDNS, QUIC and game traffic with room to spare.
 const udpFlowBuf = 8 << 10
 
-func handleSocks5UDP(ctx context.Context, ctl net.Conn, dial dialCtxFunc) {
+func handleSocks5UDP(ctx context.Context, ctl net.Conn, dial dialCtxFunc, usage *usageTracker) {
 	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		_, _ = ctl.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
@@ -262,6 +321,9 @@ func handleSocks5UDP(ctx context.Context, ctl net.Conn, dial dialCtxFunc) {
 						mu.Lock()
 						ca := clientAddr
 						mu.Unlock()
+						if usage != nil && rn > 0 {
+							usage.addDown(usage.getOrCreate(h), int64(rn))
+						}
 						if ca != nil {
 							pkt := buildSocksUDPDatagram(h, p, rbuf[:rn])
 							if pkt != nil {
@@ -272,7 +334,9 @@ func handleSocks5UDP(ctx context.Context, ctl net.Conn, dial dialCtxFunc) {
 				}(target, rc, dstHost, dstPort)
 			}
 			mu.Unlock()
-			_, _ = rc.Write(payload)
+			if wn, werr := rc.Write(payload); werr == nil && wn > 0 && usage != nil {
+				usage.addUp(usage.getOrCreate(dstHost), int64(wn))
+			}
 		}
 	}()
 

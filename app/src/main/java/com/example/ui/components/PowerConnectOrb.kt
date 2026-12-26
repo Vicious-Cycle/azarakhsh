@@ -266,7 +266,7 @@ fun PowerConnectOrb(
 
     Box(
         modifier = modifier
-            .size(268.dp)
+            .size(214.dp)
             .graphicsLayer {
                 val s = btnScale.value
                 scaleX = s
@@ -278,7 +278,7 @@ fun PowerConnectOrb(
         // ===== 1. Outside the sphere: ambient glow, drop shadow, ripples, rim =====
         Canvas(modifier = Modifier.fillMaxSize()) {
             val c = Offset(size.width / 2f, size.height / 2f)
-            val d = 184.dp.toPx()
+            val d = 152.dp.toPx()
             val r = d / 2f
             val c1v = c1.value
             val c2v = c2.value
@@ -357,7 +357,7 @@ fun PowerConnectOrb(
         // ===== 2. The sphere itself (also the touch target) =====
         Box(
             modifier = Modifier
-                .size(184.dp)
+                .size(152.dp)
                 .clip(CircleShape)
                 .clickable(interactionSource = interaction, indication = null, onClick = onClick)
                 .semantics { contentDescription = "دکمه اتصال یا قطع آذرخش" }
@@ -443,7 +443,7 @@ fun PowerConnectOrb(
         // ===== 3. Glass highlights + bolt, above the sphere (no touch handling) =====
         Canvas(modifier = Modifier.fillMaxSize()) {
             val c = Offset(size.width / 2f, size.height / 2f)
-            val d = 184.dp.toPx()
+            val d = 152.dp.toPx()
             val r = d / 2f
 
             // big top reflection

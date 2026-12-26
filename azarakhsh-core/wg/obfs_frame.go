@@ -177,11 +177,14 @@ func padFor(p []byte) int {
 	case wgMsgType(p) >= 1 && wgMsgType(p) <= 3:
 		pad = 220 + fastInt(421) - frameOverhead - n
 	case n <= 64:
-		pad = 100 + fastInt(221) - frameOverhead - n
+		// Keepalives (32B): spread across 80..180 bytes (101 distinct sizes) to hide fixed size with ~40% less overhead.
+		pad = 80 + fastInt(101) - frameOverhead - n
 	case n <= 400:
-		pad = fastInt(129)
+		// Small data packets & TCP ACKs: light jitter (0..24B instead of 0..128B) cuts chat/AI streaming overhead drastically.
+		pad = fastInt(25)
 	default:
-		pad = fastInt(49)
+		// Bulk data packets: light jitter (0..16B instead of 0..48B).
+		pad = fastInt(17)
 	}
 	if limit := frameMaxTotal - frameOverhead - n; pad > limit {
 		pad = limit
@@ -192,8 +195,8 @@ func padFor(p []byte) int {
 	return pad
 }
 
-// junkPad: a junk frame is 51..610 bytes in total.
-func junkPad() int { return 20 + fastInt(560) }
+// junkPad: a junk frame is 51..270 bytes in total (lighter data footprint while staying above 51B).
+func junkPad() int { return 20 + fastInt(220) }
 
 var wgSealBodyPool = sync.Pool{New: func() any { b := make([]byte, frameMaxTotal); return &b }}
 
@@ -277,12 +280,12 @@ func (c *frameCodec) junkBurst() [][]byte { return c.junkFrames(2 + fastInt(3)) 
 // followed by a junk frame, at most one every 400 ms, so the extra traffic is
 // a few percent of the packets and the pattern is not periodic.
 func (c *frameCodec) maybeJunk() []byte {
-	if fastInt(48) != 0 {
+	if fastInt(180) != 0 {
 		return nil
 	}
 	now := c.now()
 	c.mu.Lock()
-	if now.Sub(c.lastJunk) < 400*time.Millisecond {
+	if now.Sub(c.lastJunk) < 1500*time.Millisecond {
 		c.mu.Unlock()
 		return nil
 	}
