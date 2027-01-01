@@ -71,7 +71,7 @@ class TunnelRepository(private val db: AppDatabase) {
     suspend fun toggleServerParallelActive(endpoint: ServerEndpointEntity) {
         val enabling = !endpoint.isParallelActive
         serverDao.update(endpoint.copy(isParallelActive = enabling))
-        // Only GAS_SCRIPT + HYBRID_BRIDGE (TGX) may be active simultaneously; all other types are mutually exclusive.
+        // Multiple GAS_SCRIPT nodes may stay active alongside 1 Cloudflare worker (HYBRID_BRIDGE / CF_WORKER_WS).
         if (enabling) {
             enforceExclusiveSelection(endpoint.id, endpoint.endpointType)
         }
@@ -83,9 +83,15 @@ class TunnelRepository(private val db: AppDatabase) {
             .forEach { other ->
                 val keepOther = when (activeType) {
                     EndpointType.GAS_SCRIPT ->
-                        other.endpointType == EndpointType.GAS_SCRIPT || other.endpointType == EndpointType.HYBRID_BRIDGE
+                        other.endpointType == EndpointType.GAS_SCRIPT ||
+                            other.endpointType == EndpointType.HYBRID_BRIDGE ||
+                            other.endpointType == EndpointType.CF_WORKER_WS
                     EndpointType.HYBRID_BRIDGE ->
-                        other.endpointType == EndpointType.GAS_SCRIPT
+                        other.endpointType == EndpointType.GAS_SCRIPT ||
+                            other.endpointType == EndpointType.CF_WORKER_WS
+                    EndpointType.CF_WORKER_WS ->
+                        other.endpointType == EndpointType.GAS_SCRIPT ||
+                            other.endpointType == EndpointType.HYBRID_BRIDGE
                     else -> false
                 }
                 if (!keepOther) {

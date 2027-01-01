@@ -43,10 +43,10 @@ const (
 	hdrSize = 17
 
 	upChunk    = 128 << 10      // max upstream bytes per call
-	dnMax      = 512 << 10      // the Worker caps replies at 512 KB
+	dnMax      = 1024 << 10     // unified v14 Worker supports 1 MB replies
 	maxReply   = dnMax + 1<<10  // read limit for one reply
-	pollActive = 8 * time.Second
-	pollIdle   = 20 * time.Second
+	pollActive = 18 * time.Second
+	pollIdle   = 25 * time.Second
 	maxFails   = 6
 	genericMax = 64 // concurrent non-Telegram sessions
 	badHostTTL = 10 * time.Minute

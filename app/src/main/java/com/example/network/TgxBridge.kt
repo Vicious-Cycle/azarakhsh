@@ -43,9 +43,9 @@ object TgxBridge {
     private const val HDR = 17
 
     private const val UP_CHUNK = 128 * 1024
-    private const val DN_MAX = 512 * 1024   // worker caps at 512 KB; bigger replies = fewer 1.5 s GAS round trips
-    private const val POLL_ACTIVE_MS = 8_000
-    private const val POLL_IDLE_MS = 20_000
+    private const val DN_MAX = 1024 * 1024  // unified v14 worker supports 1 MB replies: halves GAS requests on downloads
+    private const val POLL_ACTIVE_MS = 18_000
+    private const val POLL_IDLE_MS = 25_000
     private const val MAX_CONSECUTIVE_FAILS = 6
     private const val SLOTS_PER_NODE = 20
     private const val SLOTS_MAX = 150
@@ -114,6 +114,8 @@ object TgxBridge {
     fun resolveWorker(settings: com.example.data.model.BypassSettings, engine: ParallelTunnelEngine): Pair<String, String>? {
         val node = engine.selectOrderedCandidates(com.example.data.model.EndpointType.HYBRID_BRIDGE)
             .firstOrNull { it.endpointType == com.example.data.model.EndpointType.HYBRID_BRIDGE }
+            ?: engine.selectOrderedCandidates(com.example.data.model.EndpointType.CF_WORKER_WS)
+                .firstOrNull { it.endpointType == com.example.data.model.EndpointType.CF_WORKER_WS }
         val url = node?.url?.takeIf { it.isNotBlank() } ?: settings.tgHybridWorkerUrl
         val secret = node?.secretKey?.takeIf { it.isNotBlank() } ?: settings.tgHybridWorkerSecret
         return if (url.isBlank() || secret.isBlank()) null else url to secret

@@ -1019,17 +1019,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deployCloudflareWorker(apiToken: String, scriptName: String, isTgx: Boolean = false) {
+    fun deployCloudflareWorker(apiToken: String, scriptName: String, isTgx: Boolean = true) {
         if (_cfDeployState.value.isDeploying) return
         val secret = generatedSecret.value
         viewModelScope.launch(Dispatchers.IO) {
-            _cfDeployState.value = CfDeployUiState(isDeploying = true, statusText = if (isTgx) "شروع دیپلوی ورکر TGX..." else "شروع دیپلوی ورکر کلودفلر (CF-WS)...")
+            _cfDeployState.value = CfDeployUiState(isDeploying = true, statusText = "شروع ساخت خودکار ورکر یکپارچه کلودفلر (Durable Object)...")
             val res = com.example.network.CloudflareAutoDeployer.deployWorker(
                 engine = engine,
                 apiToken = apiToken,
                 rawScriptName = scriptName,
                 secretKey = secret,
-                isTgx = isTgx,
+                isTgx = true,
                 onProgress = { step ->
                     _cfDeployState.value = CfDeployUiState(isDeploying = true, statusText = step)
                 }
@@ -1041,55 +1041,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     accountId = res.accountId,
                     subdomain = res.subdomain
                 )
-                if (isTgx) {
-                    val tgxEntity = ServerEndpointEntity(
-                        name = res.scriptName,
-                        url = res.workerUrl,
-                        secretKey = secret,
-                        type = EndpointType.HYBRID_BRIDGE.name,
-                        isParallelActive = true,
-                        isHealthy = true,
-                        lastLatencyMs = 0
+                val targetType = if (isTgx) EndpointType.HYBRID_BRIDGE else EndpointType.CF_WORKER_WS
+                val entity = ServerEndpointEntity(
+                    name = res.scriptName,
+                    url = res.workerUrl,
+                    secretKey = secret,
+                    type = targetType.name,
+                    isParallelActive = true,
+                    isHealthy = true,
+                    lastLatencyMs = 0
+                )
+                val savedId = repository.addOrUpdateServer(entity, isOnline = true)
+                repository.updateServerHealth(savedId, 1, true)
+                settingsRepo.updateSettings { cfg ->
+                    val nextProto = if (cfg.protocol == TunnelProtocol.GAS_PARALLEL) TunnelProtocol.HYBRID_SMART else cfg.protocol
+                    cfg.copy(
+                        protocol = nextProto,
+                        tgHybridWorkerUrl = res.workerUrl,
+                        tgHybridWorkerSecret = secret,
+                        tgHybridEnabled = true
                     )
-                    val savedTgxId = repository.addOrUpdateServer(tgxEntity, isOnline = true)
-                    repository.updateServerHealth(savedTgxId, 1, true)
-                    settingsRepo.updateSettings { cfg ->
-                        cfg.copy(
-                            tgHybridWorkerUrl = res.workerUrl,
-                            tgHybridWorkerSecret = secret
-                        )
-                    }
-                    _cfDeployState.value = CfDeployUiState(
-                        isDeploying = false,
-                        statusText = "${res.message}${if (res.viaGas) " (از طریق رله گوگل)" else ""} • به سرورهای TGX اضافه شد",
-                        deployedUrl = res.workerUrl,
-                        isError = false
-                    )
-                    showMessage("ورکر TGX (${res.scriptName}) با موفقیت دیپلوی و به سرورها اضافه شد")
-                } else {
-                    val entity = ServerEndpointEntity(
-                        name = res.scriptName,
-                        url = res.workerUrl,
-                        secretKey = secret,
-                        type = EndpointType.CF_WORKER_WS.name,
-                        isParallelActive = true,
-                        isHealthy = true,
-                        lastLatencyMs = 0
-                    )
-                    val savedId = repository.addOrUpdateServer(entity, isOnline = true)
-                    repository.updateServerHealth(savedId, 1, true)
-                    settingsRepo.updateSettings { cfg ->
-                        val nextProto = if (cfg.protocol == TunnelProtocol.GAS_PARALLEL) TunnelProtocol.HYBRID_SMART else cfg.protocol
-                        cfg.copy(protocol = nextProto)
-                    }
-                    _cfDeployState.value = CfDeployUiState(
-                        isDeploying = false,
-                        statusText = "${res.message}${if (res.viaGas) " (از طریق رله گوگل)" else ""} • به سرورهای CF-WS اضافه شد",
-                        deployedUrl = res.workerUrl,
-                        isError = false
-                    )
-                    showMessage("ورکر کلودفلر (${res.scriptName}) با موفقیت دیپلوی و فعال شد")
                 }
+                val modeBadge = if (res.tgxMode == "durable-object") "Durable Object فعال" else (res.tgxMode.ifBlank { "Memory" })
+                _cfDeployState.value = CfDeployUiState(
+                    isDeploying = false,
+                    statusText = "${res.message}${if (res.viaGas) " (از طریق رله گوگل)" else ""} • $modeBadge • همراه اسکریپت‌های گوگل فعال شد",
+                    deployedUrl = res.workerUrl,
+                    isError = false
+                )
+                showMessage("ورکر یکپارچه (${res.scriptName}) با $modeBadge آماده و فعال شد")
             } else {
                 _cfDeployState.value = CfDeployUiState(
                     isDeploying = false,

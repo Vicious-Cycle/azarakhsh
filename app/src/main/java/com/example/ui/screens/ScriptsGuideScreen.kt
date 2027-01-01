@@ -971,7 +971,7 @@ fun ScriptsGuideScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Text(
-                                            text = if (selectedScriptType == 2) "دیپلوی خودکار ورکر TGX (جداگانه)" else "دیپلوی خودکار ورکر کلودفلر (CF-WS)",
+                                            text = "ساخت خودکار کلودفلر یکپارچه (Durable Object + TGX + Gemini)",
                                             style = MaterialTheme.typography.titleSmall,
                                             color = EmeraldPrimary,
                                             modifier = Modifier.weight(1f)
@@ -990,7 +990,7 @@ fun ScriptsGuideScreen(
                                         }
                                     }
                                     Text(
-                                        text = "در صفحه توکن‌ها روی Create Token ← Use template (قالب Edit Cloudflare Workers) بزنید، توکن را کپی و اینجا وارد کنید تا ورکر همراه با Durable Object و کلید فعلی خودکار ساخته و به سرورها اضافه شود.",
+                                        text = "فقط API Token (قالب Edit Cloudflare Workers) را وارد کنید تا ورکر یکپارچه v14 همراه با Durable Object، حالت کم‌مصرف (لانگ‌پول ۲۵ ثانیه)، مسیر پرسرعت Gemini و کلید شما خودکار ساخته شود. می‌توانید چندین اسکریپت گوگل را همزمان با این ورکر فعال نگه دارید.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -1088,9 +1088,8 @@ fun ScriptsGuideScreen(
                                             Spacer(modifier = Modifier.width(8.dp))
                                         }
                                         Text(
-                                            if (cfDeployState.isDeploying) "در حال دیپلوی..."
-                                            else if (selectedScriptType == 2) "آپلود خودکار ورکر TGX"
-                                            else "آپلود خودکار ورکر کلودفلر (CF-WS)"
+                                            if (cfDeployState.isDeploying) "در حال ساخت و اتصال خودکار..."
+                                            else "ساخت و اتصال خودکار کلودفلر (Durable Object)"
                                         )
                                     }
                                     var cfCustomDomain by remember { mutableStateOf("") }
@@ -1138,8 +1137,8 @@ fun ScriptsGuideScreen(
                                     Text(
                                         text = when (selectedScriptType) {
                                             0 -> "Code.gs • اسکریپت گوگل"
-                                            1 -> "worker-cfws.js • ورکر عادی کلودفلر"
-                                            else -> "worker-tgx.js • ورکر اختصاصی TGX"
+                                            1 -> "worker-unified.js • ورکر یکپارچه کلودفلر (DO + WS + /__fetch)"
+                                            else -> "worker-unified.js • ورکر یکپارچه کلودفلر (TGX + DO)"
                                         },
                                         style = MaterialTheme.typography.labelLarge,
                                         color = MaterialTheme.colorScheme.primary

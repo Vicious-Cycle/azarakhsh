@@ -1,5 +1,5 @@
 /**
- * Edge Telemetry & Session Transport Service (v13-custom-clean)
+ * Edge Telemetry & Session Transport Service (v14-unified-do)
  */
 import { connect } from 'cloudflare:sockets';
 
@@ -9,7 +9,7 @@ const ALLOW_ANY_DEST = true;
 // ============================================================================
 // 1. Session Frame Engine (/__tgx/)
 // ============================================================================
-const TGX_IDLE_MS = 90000;
+const TGX_IDLE_MS = 120000;
 const TGX_DN_CAP = 4 * 1024 * 1024;
 const TGX_HDR = 17;
 const F_EOF = 1, F_ERR = 2, F_NOSESS = 4, F_GAP = 8;
@@ -161,8 +161,8 @@ class TgxRawSession {
         this.waiters.push(fin);
         setTimeout(fin, waitMs);
       });
-      if (!this.eof && (this.dnEnd - dnAck) > 0 && (this.dnEnd - dnAck) < 16384) {
-        await new Promise((r) => setTimeout(r, 35));
+      if (!this.eof && waitMs >= 5000 && (this.dnEnd - dnAck) > 0 && (this.dnEnd - dnAck) < 32768) {
+        await new Promise((r) => setTimeout(r, 55));
       }
     }
     const data = this.collect(dnAck, max);
@@ -224,7 +224,7 @@ async function serveTgx(request, url, holder, hooks) {
     const uo = numParam(q.get("uo"), s.upNext);
     const dn = numParam(q.get("dn"), s.dnBase);
     const waitMs = Math.min(25000, numParam(q.get("w"), 0));
-    const max = Math.min(1048576, Math.max(1024, numParam(q.get("m"), 524288)));
+    const max = Math.min(1048576, Math.max(1024, numParam(q.get("m"), 1048576)));
     const body = new Uint8Array(await request.arrayBuffer());
     let gap = false;
     if (body.length) {
@@ -387,7 +387,7 @@ async function handleWs(request, env) {
 
   const upgrade = request.headers.get("Upgrade");
   if (!upgrade || upgrade.toLowerCase() !== "websocket") {
-    return new Response(JSON.stringify({ status: "ok", ver: "v13-custom-clean" }), {
+    return new Response(JSON.stringify({ status: "ok", ver: "v14-unified-do" }), {
       status: 200,
       headers: { "content-type": "application/json" }
     });
@@ -623,7 +623,7 @@ async function handleWs(request, env) {
       }
       if (!wsClosed) {
         server.send(JSON.stringify({
-          type: "CONNECTED", ver: "v13-custom-clean",
+          type: "CONNECTED", ver: "v14-unified-do",
           route: viaRelay ? "proxy" : "direct", via: viaRelay ? currentRelay : "",
           ms: Date.now() - t0, directFail
         }));
@@ -644,7 +644,7 @@ async function handleWs(request, env) {
         if (ctrl.type === "STAT") {
           const nowT = Date.now();
           server.send(JSON.stringify({
-            type: "STAT", ver: "v13-custom-clean", age: nowT - bornAt,
+            type: "STAT", ver: "v14-unified-do", age: nowT - bornAt,
             up: upRecv, wr: upWr, pend: pendingBytes, pendChunks: pending.length,
             rx: rxTotal, dnSent, dnAcked, flow: flowOn,
             sinceRx: lastRxAt ? nowT - lastRxAt : -1, sinceWr: lastWrAt ? nowT - lastWrAt : -1,
@@ -683,6 +683,55 @@ async function handleWs(request, env) {
   return new Response(null, { status: 101, webSocket: client });
 }
 
+async function handleEdgeFetch(request) {
+  const url = new URL(request.url);
+  const auth = request.headers.get("X-Tunnel-Auth") || url.searchParams.get("t");
+  if (auth !== APP_SECRET) return new Response("Unauthorized", { status: 403 });
+  if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+  let payload;
+  try { payload = await request.json(); } catch (_) { return new Response("bad json", { status: 400 }); }
+  const target = String((payload && payload.url) || "");
+  if (!target.startsWith("https://") && !target.startsWith("http://")) {
+    return new Response("bad url", { status: 400 });
+  }
+  let parsed;
+  try { parsed = new URL(target); } catch (_) { return new Response("bad url", { status: 400 }); }
+  const port = parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80);
+  if (!hostAllowed(parsed.hostname, port)) return new Response("host_not_allowed", { status: 403 });
+
+  const method = String((payload && payload.method) || "GET").toUpperCase();
+  const inHeaders = (payload && payload.headers) || {};
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(inHeaders)) {
+    const lk = k.toLowerCase();
+    if (lk === "host" || lk === "content-length" || lk === "connection" || lk === "x-tunnel-auth") continue;
+    headers.set(k, String(v));
+  }
+  let body = undefined;
+  if (method !== "GET" && method !== "HEAD" && payload && typeof payload.bodyB64 === "string" && payload.bodyB64.length) {
+    const bin = atob(payload.bodyB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    body = bytes;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 55000);
+  try {
+    const up = await fetch(target, { method, headers, body, redirect: "follow", signal: ctrl.signal });
+    const outHeaders = new Headers(up.headers);
+    outHeaders.set("cache-control", "no-store");
+    outHeaders.set("x-edge-status", String(up.status));
+    return new Response(up.body, { status: up.status, headers: outHeaders });
+  } catch (e) {
+    return new Response(JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) }), {
+      status: 502,
+      headers: { "content-type": "application/json" }
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ============================================================================
 // 3. Entrypoint
 // ============================================================================
@@ -691,7 +740,7 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/ping" || url.searchParams.get("ping") === "1") {
       return new Response(JSON.stringify({
-        ok: true, ver: "v13-custom-clean", tgx: "tgx-2",
+        ok: true, ver: "v14-unified-do", tgx: "tgx-3", features: ["do", "ws", "fetch"],
         tgxMode: (env && env.TGX) ? "durable-object" : "memory",
         colo: (request.cf && request.cf.colo) || "", country: (request.cf && request.cf.country) || "", ts: Date.now()
       }), { headers: { "content-type": "application/json" } });
@@ -701,7 +750,7 @@ export default {
       if (authD !== APP_SECRET) return new Response("Unauthorized", { status: 403 });
       const live = [];
       for (const f of LIVE.values()) { try { live.push(f()); } catch (_) {} }
-      return new Response(JSON.stringify({ ok: true, ver: "v13-custom-clean", iso: ISO_ID, isoAge: Date.now() - ISO_BORN, live, recent: RECENT.slice(-20) }), {
+      return new Response(JSON.stringify({ ok: true, ver: "v14-unified-do", iso: ISO_ID, isoAge: Date.now() - ISO_BORN, live, recent: RECENT.slice(-20) }), {
         headers: { "content-type": "application/json", "cache-control": "no-store" }
       });
     }
@@ -731,6 +780,7 @@ export default {
         });
       }
     }
+    if (url.pathname === "/__fetch") return handleEdgeFetch(request);
     if (url.pathname.startsWith("/__tgx/")) return handleTgx(request, env);
     return handleWs(request, env);
   }

@@ -333,7 +333,8 @@ object CloudflareAutoDeployer {
         // Pinning the worker to one region (e.g. "aws:us-east-1") sends EVERY tunnel through that far-away datacenter
         // (slow, and it broke connections after v62). Leave empty = Cloudflare runs it at the nearest edge.
         placementRegion: String = "",
-        isTgx: Boolean = false,
+        isTgx: Boolean = true,
+        customDomain: String = "",
         onProgress: (String) -> Unit = {}
     ): DeployResult = withContext(Dispatchers.IO) {
         val token = apiToken.trim()
@@ -388,8 +389,9 @@ object CloudflareAutoDeployer {
             )
         }
 
-        onProgress(if (isTgx) "در حال آپلود ورکر TGX «$scriptName» و ثبت Durable Object..." else "در حال آپلود ورکر کلودفلر (مخصوص روشن کردن سایفون) «$scriptName»...")
-        val scriptCode = if (isTgx) ScriptTemplates.generateTgxWorkerScript(secretKey, allowAnyHost = true) else ScriptTemplates.generateCloudflareWorkerScript(secretKey, allowAnyHost = true)
+        onProgress("در حال آپلود ورکر یکپارچه کلودفلر «$scriptName» همراه با Durable Object...")
+        val scriptCode = ScriptTemplates.generateCloudflareWorkerScript(secretKey, allowAnyHost = true)
+        val wantDo = true
 
         fun metadata(withBinding: Boolean, withMigration: Boolean, withPlacement: Boolean): String = JSONObject().apply {
             put("main_module", "worker.js")
@@ -431,15 +433,15 @@ object CloudflareAutoDeployer {
         }
 
         var usePlacement = placementRegion.isNotBlank()
-        var upResp = upload(withBinding = isTgx, withMigration = isTgx, withPlacement = usePlacement)
+        var upResp = upload(withBinding = wantDo, withMigration = wantDo, withPlacement = usePlacement)
         usedGas = usedGas || upResp.viaGas
         if (!upResp.ok && usePlacement && upResp.body.contains("placement", ignoreCase = true)) {
             onProgress("حساب کلودفلر Placement را نپذیرفت؛ در حال آپلود بدون Placement...")
             usePlacement = false
-            upResp = upload(withBinding = isTgx, withMigration = isTgx, withPlacement = false)
+            upResp = upload(withBinding = wantDo, withMigration = wantDo, withPlacement = false)
             usedGas = usedGas || upResp.viaGas
         }
-        if (isTgx && !upResp.ok && (upResp.body.contains("already", ignoreCase = true) ||
+        if (wantDo && !upResp.ok && (upResp.body.contains("already", ignoreCase = true) ||
                 upResp.body.contains("10064") ||
                 upResp.body.contains("10075") ||
                 upResp.body.contains("migration", ignoreCase = true))
@@ -448,7 +450,7 @@ object CloudflareAutoDeployer {
             upResp = upload(withBinding = true, withMigration = false, withPlacement = usePlacement)
             usedGas = usedGas || upResp.viaGas
         }
-        if (isTgx && !upResp.ok && (upResp.body.contains("durable", ignoreCase = true) ||
+        if (wantDo && !upResp.ok && (upResp.body.contains("durable", ignoreCase = true) ||
                 upResp.body.contains("sqlite", ignoreCase = true) ||
                 upResp.body.contains("10097") ||
                 upResp.body.contains("entitled", ignoreCase = true) ||
@@ -476,8 +478,63 @@ object CloudflareAutoDeployer {
         )
         usedGas = usedGas || enResp.viaGas
 
-        val workerUrl = "https://$scriptName.$subdomain.workers.dev"
-        onProgress("در حال تست /ping ورکر...")
+        var workerUrl = "https://$scriptName.$subdomain.workers.dev"
+        var domainNote = ""
+        val cleanDomain = customDomain.trim().lowercase()
+            .removePrefix("https://").removePrefix("http://").substringBefore("/").substringBefore(":")
+        if (cleanDomain.isNotBlank() && cleanDomain.contains(".")) {
+            onProgress("در حال اتصال دامنه اختصاصی $cleanDomain...")
+            val zonesResp = request(
+                engine = engine,
+                url = "https://api.cloudflare.com/client/v4/zones?account.id=$accountId&per_page=50",
+                method = "GET",
+                headers = authHeaders
+            )
+            usedGas = usedGas || zonesResp.viaGas
+            val matchedZoneId = runCatching {
+                val arr = JSONObject(zonesResp.body).optJSONArray("result") ?: return@runCatching ""
+                var bestLen = -1
+                var bestId = ""
+                for (i in 0 until arr.length()) {
+                    val z = arr.optJSONObject(i) ?: continue
+                    val zName = z.optString("name").lowercase()
+                    val zId = z.optString("id")
+                    if (zName.isNotBlank() && zId.isNotBlank() &&
+                        (cleanDomain == zName || cleanDomain.endsWith(".$zName")) &&
+                        zName.length > bestLen
+                    ) {
+                        bestLen = zName.length
+                        bestId = zId
+                    }
+                }
+                bestId
+            }.getOrDefault("")
+            if (matchedZoneId.isNotBlank()) {
+                val domPayload = JSONObject().apply {
+                    put("environment", "production")
+                    put("hostname", cleanDomain)
+                    put("service", scriptName)
+                    put("zone_id", matchedZoneId)
+                }.toString()
+                val bindResp = request(
+                    engine = engine,
+                    url = "https://api.cloudflare.com/client/v4/accounts/$accountId/workers/domains",
+                    method = "PUT",
+                    headers = authHeaders + ("Content-Type" to "application/json"),
+                    bodyBytes = domPayload.toByteArray(Charsets.UTF_8)
+                )
+                usedGas = usedGas || bindResp.viaGas
+                if (bindResp.ok) {
+                    workerUrl = "https://$cleanDomain"
+                    domainNote = " • متصل به $cleanDomain"
+                } else {
+                    domainNote = " (خطای اتصال دامنه؛ از workers.dev استفاده شد)"
+                }
+            } else {
+                domainNote = " (زون $cleanDomain در این اکانت پیدا نشد؛ از workers.dev استفاده شد)"
+            }
+        }
+        onProgress("در حال تست /ping ورکر یکپارچه...")
         // a fresh worker needs a few seconds to propagate: retry instead of trusting one answer
         var pingOk = false
         var tgxMode = ""
@@ -502,8 +559,7 @@ object CloudflareAutoDeployer {
             tgxMode = tgxMode,
             viaGas = usedGas,
             message = if (pingOk) {
-                if (isTgx) "ورکر TGX با موفقیت دیپلوی و تست شد (tgxMode=$modeText)"
-                else "ورکر مخصوص روشن کردن سایفون (v15-psiphon-bootstrap) با موفقیت دیپلوی و تست شد"
+                "ورکر یکپارچه کلودفلر (v14-unified-do) آماده و تایید شد (حالت: $modeText)$domainNote"
             } else {
                 "ورکر آپلود شد ولی /ping از این شبکه جواب نداد؛ چند ثانیه بعد از تب سرورها تست کنید"
             }
