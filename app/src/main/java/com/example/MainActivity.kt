@@ -451,10 +451,10 @@ fun ScriptTunnelApp(
                                     isCaInstalled = vm.isMitmCaInstalled.collectAsStateWithLifecycle().value,
                                     onInstallCa = {
                                         val launched = runCatching {
-                                            startActivity(vm.createCaInstallIntent())
+                                            context.startActivity(vm.createCaInstallIntent())
                                             true
                                         }.getOrDefault(false) || vm.createCaInstallCandidates().any { cand ->
-                                            runCatching { startActivity(cand); true }.getOrDefault(false)
+                                            runCatching { context.startActivity(cand); true }.getOrDefault(false)
                                         }
                                         if (launched) {
                                             vm.showMessage("صفحه نصب گواهی CA باز شد؛ پس از نصب به اپ برگردید.")
