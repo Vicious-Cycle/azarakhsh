@@ -12,6 +12,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLEncoder
@@ -46,15 +47,15 @@ object TgxBridge {
     private const val DN_MAX = 1024 * 1024  // unified v14 worker supports 1 MB replies
     private const val POLL_ACTIVE_MS = 22_000
     private const val POLL_IDLE_MS = 25_000
-    private const val UP_COALESCE_MS = 130L           // merge rapid small MTProto ACKs/frames into 1 GAS call
+    private const val UP_COALESCE_MS = 220L           // merge rapid small MTProto ACKs/frames into 1 GAS call
     private const val UP_IMMEDIATE_BYTES = 24 * 1024  // flush immediately if >= 24 KB is queued
-    private const val UP_PIGGYBACK_WAIT_MS = 350      // piggyback quick RPC replies onto small uploads
-    private const val POLL_BURST_SMALL_MS = 180L      // let worker buffer a bigger chunk before next poll
-    private const val POLL_BURST_LARGE_MS = 90L
-    private const val POLL_IDLE_GAP_MS = 2_500L       // pause between empty idle polls
-    private const val TG_SOFT_SESSION_CAP = 6         // reap extra idle background Telegram sockets (>6)
-    private const val IDLE_REAP_MS = 55_000L
-    private const val GENERIC_IDLE_REAP_MS = 45_000L
+    private const val UP_PIGGYBACK_WAIT_MS = 600      // wait up to 600ms on upload to return reply in the SAME GAS call
+    private const val POLL_BURST_SMALL_MS = 350L      // accumulate big downlink chunk + next ACK before next call
+    private const val POLL_BURST_LARGE_MS = 180L
+    private const val POLL_IDLE_GAP_MS = 3_000L       // pause between empty idle polls (wakes immediately on upload)
+    private const val TG_SOFT_SESSION_CAP = 4         // reap extra idle background Telegram sockets (>4)
+    private const val IDLE_REAP_MS = 45_000L
+    private const val GENERIC_IDLE_REAP_MS = 35_000L
     private const val MAX_CONSECUTIVE_FAILS = 6
     private const val SLOTS_PER_NODE = 20
     private const val SLOTS_MAX = 150
@@ -334,6 +335,12 @@ object TgxBridge {
             return call(engine, base, secret, "x?sid=$sid&uo=$uo&dn=$dn&w=$waitMs&m=$DN_MAX", if (body.isEmpty()) null else body, low)
         }
 
+        // Deliver any initial ServerHello / MTProto handshake bytes piggybacked in the 'o' reply
+        if (deliver(opened)) {
+            endReason.set("open:EOF")
+            finished.complete(Unit)
+        }
+
         fun handle(r: Reply?, source: String): Boolean {
             if (r == null) {
                 if (fails.incrementAndGet() >= MAX_CONSECUTIVE_FAILS) {
@@ -399,47 +406,19 @@ object TgxBridge {
                     clientEof.set(true)
                     wake.trySend(Unit)
                 }
-                // buffer -> worker (coalesced: merges bursts of small frames into 1 GAS call + piggybacks quick replies)
-                val senderJob = launch(Dispatchers.IO) {
+                // Single unified half-duplex pump per session:
+                // Eliminates concurrent sender+poller duplicate calls (2x savings) and combines upload + download
+                // in the same GAS call with smart coalescing & burst pacing.
+                val pumpJob = launch(Dispatchers.IO) {
                     try {
                         while (!finished.isCompleted) {
+                            val silentMs = System.currentTimeMillis() - lastActivity.get()
                             if (!up.hasPending()) {
                                 if (clientEof.get()) {
                                     endReason.set("clientEof")
                                     finished.complete(Unit)
                                     break
                                 }
-                                wake.receive()
-                                continue
-                            }
-                            // Coalesce rapid small writes (pings, ACKs, handshake frames) for up to 130ms
-                            val coalesceDeadline = System.currentTimeMillis() + UP_COALESCE_MS
-                            while (!finished.isCompleted && !clientEof.get() && up.pendingBytes() < UP_IMMEDIATE_BYTES) {
-                                val rem = coalesceDeadline - System.currentTimeMillis()
-                                if (rem <= 0L) break
-                                delay(minOf(25L, rem))
-                            }
-                            val (uo, chunk) = up.snapshot(UP_CHUNK)
-                            if (chunk.isEmpty()) continue
-                            val piggyWait = if (chunk.size < 16 * 1024) UP_PIGGYBACK_WAIT_MS else 0
-                            val r = exchange(uo, chunk, piggyWait)
-                            if (r == null) delay(300L * fails.get().coerceAtLeast(1))
-                            handle(r, "send")
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        endReason.set("sendEx:${e.javaClass.simpleName}")
-                        finished.complete(Unit)
-                    }
-                }
-                // worker -> client (eco long-poll: burst pacing + idle secondary-session reaping)
-                val pollerJob = launch(Dispatchers.IO) {
-                    try {
-                        while (!finished.isCompleted) {
-                            val silentMs = System.currentTimeMillis() - lastActivity.get()
-                            // Reap silent generic sessions or excess background Telegram sockets (>6) to stop idle GAS burn
-                            if (!up.hasPending()) {
                                 if (generic && silentMs > GENERIC_IDLE_REAP_MS) {
                                     endReason.set("genericIdleReap")
                                     finished.complete(Unit)
@@ -451,32 +430,54 @@ object TgxBridge {
                                     break
                                 }
                             }
-                            val idle = silentMs > 25_000L
-                            val r = exchange(up.ackedOffset(), ByteArray(0), if (idle) POLL_IDLE_MS else POLL_ACTIVE_MS)
+
+                            val r: Reply? = if (up.hasPending()) {
+                                // Coalesce rapid small frames (MTProto ACKs/pings/TLS records) into 1 GAS call
+                                val coalesceDeadline = System.currentTimeMillis() + UP_COALESCE_MS
+                                while (!finished.isCompleted && !clientEof.get() && up.pendingBytes() < UP_IMMEDIATE_BYTES) {
+                                    val rem = coalesceDeadline - System.currentTimeMillis()
+                                    if (rem <= 0L) break
+                                    delay(minOf(30L, rem))
+                                }
+                                val (uo, chunk) = up.snapshot(UP_CHUNK)
+                                val moreUpQueued = up.pendingBytes() > chunk.size
+                                val waitMs = if (moreUpQueued) 0 else UP_PIGGYBACK_WAIT_MS
+                                exchange(uo, chunk, waitMs)
+                            } else {
+                                val idle = silentMs > 25_000L
+                                exchange(up.ackedOffset(), ByteArray(0), if (idle) POLL_IDLE_MS else POLL_ACTIVE_MS)
+                            }
+
                             if (r == null) {
                                 delay(350L * fails.get().coerceAtLeast(1))
-                                handle(null, "poll")
+                                handle(null, "pump")
                                 continue
                             }
+
                             val gotBytes = r.data.size
-                            val done = handle(r, "poll")
-                            if (!done && !finished.isCompleted) {
+                            val done = handle(r, "pump")
+                            if (done || finished.isCompleted) break
+
+                            // If more upload is already queued, continue immediately; otherwise pace so the Worker
+                            // buffers a larger downlink chunk and Telegram's ACK rides along on the next single call.
+                            if (!up.hasPending()) {
+                                val idleNow = System.currentTimeMillis() - lastActivity.get() > 25_000L
                                 when {
                                     gotBytes >= 64 * 1024 -> delay(POLL_BURST_LARGE_MS)
                                     gotBytes > 0 -> delay(POLL_BURST_SMALL_MS)
-                                    idle -> delay(POLL_IDLE_GAP_MS)
+                                    idleNow -> withTimeoutOrNull(POLL_IDLE_GAP_MS) { wake.receive() }
                                 }
                             }
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        endReason.set("pollEx:${e.javaClass.simpleName}")
+                        endReason.set("pumpEx:${e.javaClass.simpleName}")
                         finished.complete(Unit)
                     }
                 }
                 finished.await()
-                readerJob.cancel(); senderJob.cancel(); pollerJob.cancel()
+                readerJob.cancel(); pumpJob.cancel()
             }
         } catch (e: CancellationException) {
             throw e

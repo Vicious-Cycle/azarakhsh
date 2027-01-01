@@ -39,12 +39,13 @@ object GeoRoute {
     )
     /** OFF: ProxyIP hosts are Cloudflare machines, they cannot relay to Google (TLS alert, RX=7B). */
     const val ENABLED = false
+    // Strictly Gemini & AI hosts only — excludes background Android Google chatter
+    // (play.google.com, clients1.google.com, fcmregistrations, content-autofill, www.google.com)
+    // so those don't spawn dozens of TGX sessions and stay on batched GAS MITM instead.
     private val aiGoogleSuffixes = listOf(
         "gemini.google.com", "bard.google.com", "aistudio.google.com", "makersuite.google.com",
-        "generativelanguage.googleapis.com", "clients6.google.com", "accounts.google.com",
-        "apis.google.com", "ogs.google.com", "googleapis.com", "gstatic.com",
-        "googleusercontent.com", "ggpht.com", "gvt1.com", "gvt2.com", "google.com",
-        "notebooklm.google", "labs.google", "deepmind.google",
+        "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com",
+        "waa-pa.clients6.google.com", "notebooklm.google", "labs.google", "deepmind.google",
         "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
         "claude.ai", "anthropic.com"
     )

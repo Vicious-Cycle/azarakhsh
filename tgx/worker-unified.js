@@ -215,7 +215,13 @@ async function serveTgx(request, url, holder, hooks) {
     const init = new Uint8Array(await request.arrayBuffer());
     if (init.length) await s.write(0, init);
     s.lastUse = Date.now();
-    return tgxFrame(0, s.upNext, 0, null);
+    // Wait briefly (up to 350ms) to piggyback TLS ServerHello / MTProto handshake right inside the open reply
+    const first = init.length ? await s.read(0, 350, 65536) : { data: null, eof: false, start: 0 };
+    let oflags = 0;
+    if (first.eof) oflags |= F_EOF;
+    if (s.err) oflags |= F_ERR;
+    if (first.eof && hooks && hooks.onClose) { s.close(); holder.sess = null; hooks.onClose(); }
+    return tgxFrame(oflags, s.upNext, first.start, first.data);
   }
 
   const s = holder.sess;
