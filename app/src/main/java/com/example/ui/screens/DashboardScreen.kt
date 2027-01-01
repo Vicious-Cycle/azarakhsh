@@ -364,21 +364,16 @@ fun DashboardScreen(
             ) {
                 val proxyModeOn = !settings.vpnModeEnabled
                 Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .iosPressScale(
-                            pressedScale = 0.96f,
-                            haptic = true,
-                            onClick = {
-                                val nextVpn = !settings.vpnModeEnabled
-                                onToggleVpnMode(nextVpn)
-                                if (nextVpn) {
-                                    onShowMessage("حالت VPN فعال شد" + if (isConnected) " (برای اعمال دوباره وصل شوید)" else "")
-                                } else {
-                                    onShowMessage("حالت پروکسی (VPN خاموش • SOCKS5 127.0.0.1:10808) فعال شد" + if (isConnected) " (برای اعمال دوباره وصل شوید)" else "")
-                                }
-                            }
-                        ),
+                    onClick = {
+                        val nextVpn = !settings.vpnModeEnabled
+                        onToggleVpnMode(nextVpn)
+                        if (nextVpn) {
+                            onShowMessage("حالت VPN فعال شد" + if (isConnected) " (برای اعمال دوباره وصل شوید)" else "")
+                        } else {
+                            onShowMessage("حالت پروکسی (VPN خاموش • SOCKS5 127.0.0.1:10808) فعال شد" + if (isConnected) " (برای اعمال دوباره وصل شوید)" else "")
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
                     shape = MaterialTheme.shapes.medium,
                     color = if (proxyModeOn) CyanSecondary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
                     shadowElevation = cardElevation,
@@ -388,7 +383,7 @@ fun DashboardScreen(
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
@@ -402,13 +397,8 @@ fun DashboardScreen(
                     }
                 }
                 Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .iosPressScale(
-                            pressedScale = 0.96f,
-                            haptic = true,
-                            onClick = onInstallCa
-                        ),
+                    onClick = onInstallCa,
+                    modifier = Modifier.weight(1f),
                     shape = MaterialTheme.shapes.medium,
                     color = if (isCaInstalled) AzarakhshSuccess.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
                     shadowElevation = cardElevation,
@@ -418,7 +408,7 @@ fun DashboardScreen(
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
@@ -438,20 +428,15 @@ fun DashboardScreen(
             ) {
                 val tgBridgeOn = settings.tgHybridEnabled
                 Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .iosPressScale(
-                            pressedScale = 0.96f,
-                            haptic = true,
-                            onClick = {
-                                val next = !tgBridgeOn
-                                onToggleTgHybrid(next)
-                                onShowMessage(
-                                    if (next) "پل ترکیبی TGX (حالت کم‌مصرف) روشن شد"
-                                    else "پل ترکیبی TGX خاموش شد (فقط اسکریپت گوگل خالص)"
-                                )
-                            }
-                        ),
+                    onClick = {
+                        val next = !tgBridgeOn
+                        onToggleTgHybrid(next)
+                        onShowMessage(
+                            if (next) "پل ترکیبی TGX (حالت کم‌مصرف) روشن شد"
+                            else "پل ترکیبی TGX خاموش شد (فقط اسکریپت گوگل خالص)"
+                        )
+                    },
+                    modifier = Modifier.weight(1f),
                     shape = MaterialTheme.shapes.medium,
                     color = if (tgBridgeOn) EmeraldPrimary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
                     shadowElevation = cardElevation,
@@ -461,7 +446,7 @@ fun DashboardScreen(
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
@@ -476,26 +461,15 @@ fun DashboardScreen(
                 }
                 val tgAllOn = settings.tgHybridEnabled && settings.tgHybridAllTraffic
                 Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .iosPressScale(
-                            pressedScale = 0.96f,
-                            haptic = true,
-                            onClick = {
-                                if (!settings.tgHybridEnabled) {
-                                    onToggleTgHybrid(true)
-                                    onToggleTgHybridAllTraffic(true)
-                                    onShowMessage("پل TGX و عبور کل ترافیک روشن شد")
-                                } else {
-                                    val nextAll = !settings.tgHybridAllTraffic
-                                    onToggleTgHybridAllTraffic(nextAll)
-                                    onShowMessage(
-                                        if (nextAll) "همه ترافیک روی پل TGX فعال شد"
-                                        else "پل TGX فقط برای تلگرام و جمنای (کم‌مصرف‌تر)"
-                                    )
-                                }
-                            }
-                        ),
+                    onClick = {
+                        val nextAll = !tgAllOn
+                        onToggleTgHybridAllTraffic(nextAll)
+                        onShowMessage(
+                            if (nextAll) "همه ترافیک روی پل TGX فعال شد"
+                            else "پل TGX فقط برای تلگرام و جمنای (کم‌مصرف‌تر)"
+                        )
+                    },
+                    modifier = Modifier.weight(1f),
                     shape = MaterialTheme.shapes.medium,
                     color = if (tgAllOn) CyanSecondary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
                     shadowElevation = cardElevation,
@@ -505,7 +479,7 @@ fun DashboardScreen(
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {

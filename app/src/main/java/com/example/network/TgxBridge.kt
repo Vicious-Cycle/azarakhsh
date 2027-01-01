@@ -48,10 +48,13 @@ object TgxBridge {
     private const val POLL_ACTIVE_MS = 22_000
     private const val POLL_IDLE_MS = 25_000
     private const val UP_COALESCE_MS = 220L           // merge rapid small MTProto ACKs/frames into 1 GAS call
+    private const val UP_COALESCE_GENERIC_MS = 50L    // interactive HTTPS/Gemini: flush TLS Finished + HTTP/2 immediately
     private const val UP_IMMEDIATE_BYTES = 24 * 1024  // flush immediately if >= 24 KB is queued
-    private const val UP_PIGGYBACK_WAIT_MS = 600      // wait up to 600ms on upload to return reply in the SAME GAS call
+    private const val UP_PIGGYBACK_WAIT_MS = 600      // wait up to 600ms on Telegram upload to piggyback reply
+    private const val UP_PIGGYBACK_GENERIC_WAIT_MS = 1_200 // Gemini/HTTPS: wait up to 1.2s so HTTP response rides same call
     private const val POLL_BURST_SMALL_MS = 350L      // accumulate big downlink chunk + next ACK before next call
     private const val POLL_BURST_LARGE_MS = 180L
+    private const val POLL_BURST_GENERIC_MS = 40L     // Gemini/HTTPS: stream multi-chunk responses with minimal delay
     private const val POLL_IDLE_GAP_MS = 3_000L       // pause between empty idle polls (wakes immediately on upload)
     private const val TG_SOFT_SESSION_CAP = 4         // reap extra idle background Telegram sockets (>4)
     private const val IDLE_REAP_MS = 45_000L
@@ -433,15 +436,17 @@ object TgxBridge {
 
                             val r: Reply? = if (up.hasPending()) {
                                 // Coalesce rapid small frames (MTProto ACKs/pings/TLS records) into 1 GAS call
-                                val coalesceDeadline = System.currentTimeMillis() + UP_COALESCE_MS
+                                val coalesceMs = if (generic) UP_COALESCE_GENERIC_MS else UP_COALESCE_MS
+                                val coalesceDeadline = System.currentTimeMillis() + coalesceMs
                                 while (!finished.isCompleted && !clientEof.get() && up.pendingBytes() < UP_IMMEDIATE_BYTES) {
                                     val rem = coalesceDeadline - System.currentTimeMillis()
                                     if (rem <= 0L) break
-                                    delay(minOf(30L, rem))
+                                    delay(minOf(20L, rem))
                                 }
                                 val (uo, chunk) = up.snapshot(UP_CHUNK)
                                 val moreUpQueued = up.pendingBytes() > chunk.size
-                                val waitMs = if (moreUpQueued) 0 else UP_PIGGYBACK_WAIT_MS
+                                val piggyWait = if (generic) UP_PIGGYBACK_GENERIC_WAIT_MS else UP_PIGGYBACK_WAIT_MS
+                                val waitMs = if (moreUpQueued) 0 else piggyWait
                                 exchange(uo, chunk, waitMs)
                             } else {
                                 val idle = silentMs > 25_000L
@@ -458,15 +463,18 @@ object TgxBridge {
                             val done = handle(r, "pump")
                             if (done || finished.isCompleted) break
 
-                            // If more upload is already queued, continue immediately; otherwise pace so the Worker
-                            // buffers a larger downlink chunk and Telegram's ACK rides along on the next single call.
+                            // If more upload is already queued, continue immediately; otherwise pace with wake-interruptible
+                            // wait so client uploads (e.g. TLS Finished / HTTP/2 request / Telegram ACK) never block on sleep.
                             if (!up.hasPending()) {
                                 val idleNow = System.currentTimeMillis() - lastActivity.get() > 25_000L
-                                when {
-                                    gotBytes >= 64 * 1024 -> delay(POLL_BURST_LARGE_MS)
-                                    gotBytes > 0 -> delay(POLL_BURST_SMALL_MS)
-                                    idleNow -> withTimeoutOrNull(POLL_IDLE_GAP_MS) { wake.receive() }
+                                val paceMs = when {
+                                    generic && gotBytes > 0 -> POLL_BURST_GENERIC_MS
+                                    gotBytes >= 64 * 1024 -> POLL_BURST_LARGE_MS
+                                    gotBytes > 0 -> POLL_BURST_SMALL_MS
+                                    idleNow -> POLL_IDLE_GAP_MS
+                                    else -> 0L
                                 }
+                                if (paceMs > 0L) withTimeoutOrNull(paceMs) { wake.receive() }
                             }
                         }
                     } catch (e: CancellationException) {

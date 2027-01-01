@@ -498,7 +498,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cfWsSmartEnabled = false
                     )
                 } else {
-                    it.copy(tgHybridEnabled = false, cfWsSmartEnabled = true)
+                    it.copy(
+                        tgHybridEnabled = false,
+                        tgHybridAllTraffic = false,
+                        cfWsSmartEnabled = false
+                    )
                 }
             }
         }
@@ -524,7 +528,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleTgHybridAllTraffic(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.updateSettings { it.copy(tgHybridAllTraffic = enabled) } }
+        viewModelScope.launch {
+            settingsRepo.updateSettings {
+                if (enabled) {
+                    val nextProto = if (it.protocol == TunnelProtocol.HYBRID_SMART || it.protocol == TunnelProtocol.SOCKS5_LOCAL) it.protocol else TunnelProtocol.HYBRID_SMART
+                    it.copy(
+                        protocol = nextProto,
+                        tgHybridEnabled = true,
+                        tgHybridAllTraffic = true,
+                        cfWsSmartEnabled = false
+                    )
+                } else {
+                    it.copy(tgHybridAllTraffic = false)
+                }
+            }
+        }
     }
 
     fun updateTgHybridWorkerUrl(url: String) {
@@ -787,15 +805,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleServerParallel(endpoint: ServerEndpointEntity) {
         viewModelScope.launch(Dispatchers.IO) {
+            val enabling = !endpoint.isParallelActive
             repository.toggleServerParallelActive(endpoint)
-            if (!endpoint.isParallelActive && (endpoint.endpointType == EndpointType.VLESS || endpoint.endpointType == EndpointType.WIREGUARD)) {
+            val isCfType = endpoint.endpointType == EndpointType.CF_WORKER_WS || endpoint.endpointType == EndpointType.HYBRID_BRIDGE
+            if (enabling && (endpoint.endpointType == EndpointType.VLESS || endpoint.endpointType == EndpointType.WIREGUARD)) {
                 settingsRepo.updateSettings { cfg ->
-                    cfg.copy(cfWsSmartEnabled = false, tgHybridEnabled = false)
+                    cfg.copy(cfWsSmartEnabled = false, tgHybridEnabled = false, tgHybridAllTraffic = false)
                 }
-            } else if (!endpoint.isParallelActive && endpoint.endpointType == EndpointType.CF_WORKER_WS) {
+            } else if (enabling && isCfType) {
                 settingsRepo.updateSettings { cfg ->
                     val nextProto = if (cfg.protocol == TunnelProtocol.GAS_PARALLEL) TunnelProtocol.HYBRID_SMART else cfg.protocol
                     cfg.copy(protocol = nextProto)
+                }
+            } else if (!enabling && isCfType) {
+                val stillHasCf = repository.getAllServersOnce().any {
+                    it.isParallelActive && (it.endpointType == EndpointType.CF_WORKER_WS || it.endpointType == EndpointType.HYBRID_BRIDGE)
+                }
+                if (!stillHasCf) {
+                    settingsRepo.updateSettings { cfg ->
+                        val nextProto = if (cfg.protocol == TunnelProtocol.CF_WEBSOCKET) TunnelProtocol.HYBRID_SMART else cfg.protocol
+                        cfg.copy(
+                            protocol = nextProto,
+                            cfWsSmartEnabled = false,
+                            tgHybridEnabled = false,
+                            tgHybridAllTraffic = false,
+                            tgHybridWorkerUrl = "",
+                            tgHybridWorkerSecret = ""
+                        )
+                    }
                 }
             }
         }
@@ -1057,9 +1094,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val nextProto = if (cfg.protocol == TunnelProtocol.GAS_PARALLEL) TunnelProtocol.HYBRID_SMART else cfg.protocol
                     cfg.copy(
                         protocol = nextProto,
-                        tgHybridWorkerUrl = res.workerUrl,
-                        tgHybridWorkerSecret = secret,
-                        tgHybridEnabled = true
+                        tgHybridWorkerUrl = "",
+                        tgHybridWorkerSecret = "",
+                        tgHybridEnabled = true,
+                        cfWsSmartEnabled = false
                     )
                 }
                 val modeBadge = if (res.tgxMode == "durable-object") "Durable Object فعال" else (res.tgxMode.ifBlank { "Memory" })

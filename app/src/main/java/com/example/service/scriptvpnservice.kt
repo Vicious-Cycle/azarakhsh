@@ -157,6 +157,39 @@ class ScriptVpnService : VpnService() {
                 }
             }
             val servers = container.tunnelRepository.getAllServersOnce()
+            // If user unchecked their Cloudflare worker in Servers, never silently fall back to a stale manual URL for that same worker.
+            val hasCheckedCf = servers.any {
+                it.isParallelActive && (it.endpointType == com.example.data.model.EndpointType.CF_WORKER_WS || it.endpointType == com.example.data.model.EndpointType.HYBRID_BRIDGE)
+            }
+            val staleManualCf = !hasCheckedCf && settings.tgHybridWorkerUrl.isNotBlank() && servers.any {
+                !it.isParallelActive &&
+                    (it.endpointType == com.example.data.model.EndpointType.CF_WORKER_WS || it.endpointType == com.example.data.model.EndpointType.HYBRID_BRIDGE) &&
+                    it.url.trim().trimEnd('/').equals(settings.tgHybridWorkerUrl.trim().trimEnd('/'), ignoreCase = true)
+            }
+            val effectiveStartSettings = if (staleManualCf) {
+                val cleaned = settings.copy(
+                    tgHybridEnabled = false,
+                    tgHybridAllTraffic = false,
+                    cfWsSmartEnabled = false,
+                    tgHybridWorkerUrl = "",
+                    tgHybridWorkerSecret = ""
+                )
+                latestSettings = cleaned
+                serviceScope.launch {
+                    container.settingsRepository.updateSettings { cfg ->
+                        cfg.copy(
+                            tgHybridEnabled = false,
+                            tgHybridAllTraffic = false,
+                            cfWsSmartEnabled = false,
+                            tgHybridWorkerUrl = "",
+                            tgHybridWorkerSecret = ""
+                        )
+                    }
+                }
+                cleaned
+            } else {
+                settings
+            }
             val savedCleanIps = runCatching { container.tunnelRepository.cleanIpsFlow.first() }.getOrDefault(emptyList())
             com.example.network.CleanIpScanner.seedTopIps(
                 com.example.data.model.IpProvider.CLOUDFLARE,
@@ -173,8 +206,8 @@ class ScriptVpnService : VpnService() {
                     }
                 }
             }
-            engine.updatePoolAndSettings(servers, settings)
-            TunnelLogger.sessionContext = buildSessionContext(settings, servers)
+            engine.updatePoolAndSettings(servers, effectiveStartSettings)
+            TunnelLogger.sessionContext = buildSessionContext(effectiveStartSettings, servers)
 
             BypassOkHttpFactory.socketProtector = { socket -> this@ScriptVpnService.protect(socket) }
             BypassOkHttpFactory.datagramProtector = { ds -> this@ScriptVpnService.protect(ds) }

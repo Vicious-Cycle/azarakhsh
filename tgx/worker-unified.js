@@ -161,13 +161,17 @@ class TgxRawSession {
         this.waiters.push(fin);
         setTimeout(fin, waitMs);
       });
-      if (!this.eof && waitMs >= 5000 && (this.dnEnd - dnAck) > 0 && (this.dnEnd - dnAck) < 262144) {
-        // Adaptive coalescing: batch consecutive download chunks up to 256 KB / 220 ms while keeping chat snappy (~70 ms)
-        const deadline = Date.now() + 220;
+      if (!this.eof && waitMs >= 250 && (this.dnEnd - dnAck) > 0 && (this.dnEnd - dnAck) < 262144) {
+        // Adaptive coalescing:
+        // - Long-poll (w>=5000): up to 220ms / 35ms ticks for big Telegram downloads
+        // - Handshake/interactive (250<=w<5000): up to 140ms / 20ms ticks so full TLS ServerHello+Cert & HTTP/2 headers+body arrive in ONE call
+        const longPoll = waitMs >= 5000;
+        const deadline = Date.now() + (longPoll ? 220 : 140);
+        const tickMs = longPoll ? 35 : 20;
         let lastLen = this.dnEnd - dnAck;
         let quietTicks = 0;
         while (!this.eof && (this.dnEnd - dnAck) < 262144 && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 35));
+          await new Promise((r) => setTimeout(r, tickMs));
           const curLen = this.dnEnd - dnAck;
           if (curLen > lastLen) { lastLen = curLen; quietTicks = 0; }
           else if (++quietTicks >= 2) break;
@@ -216,7 +220,7 @@ async function serveTgx(request, url, holder, hooks) {
     if (init.length) await s.write(0, init);
     s.lastUse = Date.now();
     // Wait briefly (up to 350ms) to piggyback TLS ServerHello / MTProto handshake right inside the open reply
-    const first = init.length ? await s.read(0, 350, 65536) : { data: null, eof: false, start: 0 };
+    const first = init.length ? await s.read(0, 450, 131072) : { data: null, eof: false, start: 0 };
     let oflags = 0;
     if (first.eof) oflags |= F_EOF;
     if (s.err) oflags |= F_ERR;
