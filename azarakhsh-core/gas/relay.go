@@ -54,8 +54,9 @@ type RelayPool struct {
 	mu       sync.Mutex
 	inflight map[string]*inflightCall
 
-	activeGets atomic.Int32
-	hedgesLive atomic.Int32
+	activeGets   atomic.Int32
+	hedgesLive   atomic.Int32
+	lastActivity atomic.Int64 // unix nano: used by keepWarm to skip idle pings
 
 	batchQ        chan *batchItem
 	batchOnce     sync.Once
@@ -68,7 +69,8 @@ func NewRelayPool(nodes []NodeConfig, tlsFragment bool) *RelayPool {
 	clients := make([]*http.Client, len(nodes))
 	st := make([]*nodeState, len(nodes))
 	for i, n := range nodes {
-		clients[i] = carrier.NewStealthHTTPClient(n.CleanIP, "", tlsFragment, 35*time.Second)
+		// 65s timeout accommodates Gemini/AI non-streaming generations and Telegram ~25s long-polls over Apps Script.
+		clients[i] = carrier.NewStealthHTTPClient(n.CleanIP, "", tlsFragment, 65*time.Second)
 		st[i] = &nodeState{}
 	}
 	return &RelayPool{
@@ -97,6 +99,7 @@ type gasRequestEnvelope struct {
 	FollowRedirects bool              `json:"followRedirects"`
 	Light           bool              `json:"light"`
 	GzBody          bool              `json:"gzBody"`
+	NoGz            bool              `json:"nogz,omitempty"`
 	BodyB64         string            `json:"bodyB64,omitempty"`
 }
 
@@ -116,7 +119,7 @@ type gasBatchEnvelope struct {
 }
 
 type gasOuterEnvelope struct {
-	Enc  bool   `json:"enc"`
+	Enc  any    `json:"enc"`
 	Comp string `json:"comp"`
 	Data string `json:"data"`
 }
@@ -208,6 +211,7 @@ func (p *RelayPool) Do(ctx context.Context, targetURL, method string, headers ma
 
 func (p *RelayPool) doUncached(ctx context.Context, targetURL, method string, headers map[string]string, body []byte) (int, map[string]string, []byte, error) {
 	p.stats.requests.Add(1)
+	p.lastActivity.Store(time.Now().UnixNano())
 	t0 := time.Now()
 	rq := relayRequest{URL: targetURL, Method: method, Headers: headers, Body: body}
 
@@ -225,10 +229,11 @@ func (p *RelayPool) doUncached(ctx context.Context, targetURL, method string, he
 	return p.doSingle(ctx, rq, t0)
 }
 
-// doSingle sends one request to the best node. A slow answer on an idempotent request starts a hedge on the
-// next-best node (first answer wins); a failure falls over to the next node.
+// doSingle sends one request to the best node. A slow answer on an idempotent non-media, non-heavy request
+// starts a hedge on the next-best node (first answer wins); a failure falls over to the next node.
 func (p *RelayPool) doSingle(ctx context.Context, rq relayRequest, t0 time.Time) (int, map[string]string, []byte, error) {
 	isTg := isTelegramWebRPC(rq.URL)
+	isHeavy := isGeminiOrHeavyAPI(rq.URL, rq.Method)
 	inner := gasRequestEnvelope{
 		Action:          "relay",
 		URL:             rq.URL,
@@ -237,6 +242,7 @@ func (p *RelayPool) doSingle(ctx context.Context, rq relayRequest, t0 time.Time)
 		FollowRedirects: !isTg,
 		Light:           true,
 		GzBody:          !isTg,
+		NoGz:            isTg,
 	}
 	if len(rq.Body) > 0 {
 		inner.BodyB64 = base64.StdEncoding.EncodeToString(rq.Body)
@@ -245,11 +251,14 @@ func (p *RelayPool) doSingle(ctx context.Context, rq relayRequest, t0 time.Time)
 	if err != nil {
 		return 500, nil, nil, err
 	}
-	compBytes, compLabel := compressForSend(innerBytes)
+	compBytes, compLabel := innerBytes, "none"
+	if !isTg {
+		compBytes, compLabel = compressForSend(innerBytes)
+	}
 
 	order := p.order()
 	var hedgeAfter time.Duration
-	if isIdempotentMethod(rq) && !looksLikeMedia(rq) && !isTelegramWebRPC(rq.URL) && len(order) > 1 &&
+	if isIdempotentMethod(rq) && !looksLikeMedia(rq) && !isTg && !isHeavy && len(order) > 1 &&
 		p.hedgesLive.Load() < maxLiveHedges {
 		hedgeAfter = p.hedgeDelay(order[0])
 	}
@@ -265,7 +274,7 @@ func (p *RelayPool) doSingle(ctx context.Context, rq relayRequest, t0 time.Time)
 	ch := make(chan result, len(order))
 	launch := func(idx int) {
 		go func() {
-			env, n, err := p.callNode(cctx, idx, compBytes, compLabel)
+			env, n, err := p.callNode(cctx, idx, innerBytes, compBytes, compLabel, isTg)
 			ch <- result{env, n, idx, err}
 		}()
 	}
@@ -343,19 +352,49 @@ func compressForSend(b []byte) ([]byte, string) {
 	return comp, "none"
 }
 
-// callNode performs one encrypted POST to node idx and returns the (unwrapped) response envelope.
-// It keeps the node's score, in-flight count and cooldown up to date.
-func (p *RelayPool) callNode(ctx context.Context, idx int, compBytes []byte, compLabel string) (*gasResponseEnvelope, int, error) {
+func isMacUnsupportedError(msg string) bool {
+	return msg == "invalid_auth_or_encryption" || msg == "hmac_auth_failed"
+}
+
+// callNode performs one authenticated POST to node idx and returns the (unwrapped) response envelope.
+// When allowMac is true (Telegram MTProto RPC), it uses the lightweight enc:"mac" fast path (1 HMAC call
+// in Apps Script instead of ~30 SHA-256 calls) and automatically falls back to enc:true on older scripts.
+func (p *RelayPool) callNode(ctx context.Context, idx int, plainBytes, compBytes []byte, compLabel string, allowMac bool) (*gasResponseEnvelope, int, error) {
+	useMac := allowMac && p.st[idx].macAllowed(time.Now())
+	env, n, err := p.callNodeOnce(ctx, idx, plainBytes, compBytes, compLabel, useMac)
+	if err != nil && useMac && isMacUnsupportedError(err.Error()) && ctx.Err() == nil {
+		// Deployed Apps Script predates the "mac" fast path: remember and retry with full encryption.
+		p.st[idx].disableMac(macDisableFor)
+		return p.callNodeOnce(ctx, idx, plainBytes, compBytes, compLabel, false)
+	}
+	return env, n, err
+}
+
+func (p *RelayPool) callNodeOnce(ctx context.Context, idx int, plainBytes, compBytes []byte, compLabel string, useMac bool) (*gasResponseEnvelope, int, error) {
 	node, client, st := p.nodes[idx], p.clients[idx], p.st[idx]
 	st.inflight.Add(1)
 	defer st.inflight.Add(-1)
 	t0 := time.Now()
 
-	encBytes, err := EncryptStreamHmac(compBytes, node.Secret)
+	var (
+		encBytes []byte
+		encVal   any
+		sendComp string
+		err      error
+	)
+	if useMac {
+		encBytes, err = MacOnly(plainBytes, node.Secret)
+		encVal = "mac"
+		sendComp = "none"
+	} else {
+		encBytes, err = EncryptStreamHmac(compBytes, node.Secret)
+		encVal = true
+		sendComp = compLabel
+	}
 	if err != nil {
 		return nil, 0, err
 	}
-	payload, err := json.Marshal(gasOuterEnvelope{Enc: true, Comp: compLabel, Data: base64.StdEncoding.EncodeToString(encBytes)})
+	payload, err := json.Marshal(gasOuterEnvelope{Enc: encVal, Comp: sendComp, Data: base64.StdEncoding.EncodeToString(encBytes)})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -368,7 +407,9 @@ func (p *RelayPool) callNode(ctx context.Context, idx int, compBytes []byte, com
 
 	fail := func(err error, quota bool) (*gasResponseEnvelope, int, error) {
 		if ctx.Err() == nil { // a cancelled hedge loser says nothing about the node
-			st.fail(quota)
+			if !(useMac && isMacUnsupportedError(err.Error())) {
+				st.fail(quota)
+			}
 		}
 		return nil, 0, err
 	}

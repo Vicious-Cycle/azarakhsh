@@ -19,9 +19,10 @@ const (
 	inflightPenaltyMs = 400
 	quotaCooldown     = 10 * time.Minute
 	failCooldownBase  = 15 * time.Second
-	hedgeMinDelay     = 2500 * time.Millisecond
+	macDisableFor     = 30 * time.Minute
+	hedgeMinDelay     = 3000 * time.Millisecond
 	hedgeMaxDelay     = 6 * time.Second
-	maxLiveHedges     = 4
+	maxLiveHedges     = 3
 )
 
 type nodeState struct {
@@ -29,9 +30,24 @@ type nodeState struct {
 	inflight    atomic.Int32
 	fails       atomic.Int32
 	cooldownTil atomic.Int64 // unix nano
+	macOffUntil atomic.Int64 // unix nano: deployed script predates enc:"mac"
+	lastUsed    atomic.Int64 // unix nano: last real request on this node
 }
 
 func (s *nodeState) cooling(now time.Time) bool { return now.UnixNano() < s.cooldownTil.Load() }
+
+func (s *nodeState) macAllowed(now time.Time) bool { return now.UnixNano() >= s.macOffUntil.Load() }
+
+func (s *nodeState) disableMac(d time.Duration) {
+	if d <= 0 {
+		d = macDisableFor
+	}
+	s.macOffUntil.Store(time.Now().Add(d).UnixNano())
+}
+
+func (s *nodeState) markUsed() {
+	s.lastUsed.Store(time.Now().UnixNano())
+}
 
 // observe records a successful call (EWMA, alpha 0.3) and clears the failure streak.
 func (s *nodeState) observe(ms int64) {
@@ -39,6 +55,7 @@ func (s *nodeState) observe(ms int64) {
 		ms = 1
 	}
 	s.fails.Store(0)
+	s.markUsed()
 	for {
 		prev := s.ewmaMs.Load()
 		next := ms

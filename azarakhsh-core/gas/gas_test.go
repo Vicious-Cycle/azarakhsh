@@ -475,10 +475,20 @@ func gasMock(t *testing.T, secret string, h func(inner map[string]any) any) *htt
 		var outer gasOuterEnvelope
 		_ = json.NewDecoder(r.Body).Decode(&outer)
 		raw, _ := base64.StdEncoding.DecodeString(outer.Data)
-		plain, err := DecryptStreamHmac(raw, secret)
-		if err != nil {
-			t.Errorf("decrypt: %v", err)
-			return
+		var plain []byte
+		var err error
+		if encStr, ok := outer.Enc.(string); ok && encStr == "mac" {
+			if len(raw) < 48 {
+				t.Errorf("mac packet too short: %d", len(raw))
+				return
+			}
+			plain = raw[48:]
+		} else {
+			plain, err = DecryptStreamHmac(raw, secret)
+			if err != nil {
+				t.Errorf("decrypt: %v", err)
+				return
+			}
 		}
 		if outer.Comp == "gzip" {
 			plain, _ = decompressGzip(plain)
@@ -632,5 +642,107 @@ func TestFailoverToNextNodeAndTelegramRPCNeverHedged(t *testing.T) {
 	}
 	if pool.SnapshotStats().Hedges != 0 {
 		t.Fatal("POST must not hedge")
+	}
+}
+
+func TestClassifyTelegramIpFallbackAndGemini(t *testing.T) {
+	for u, want := range map[string]bool{
+		"http://149.154.167.51/api":            true,
+		"http://91.108.56.130/api?foo=1":       true,
+		"http://1.2.3.4/api":                   false,
+		"https://venus.web.telegram.org/apiw1": true,
+	} {
+		if got := isTelegramWebRPC(u); got != want {
+			t.Errorf("isTelegramWebRPC(%s) = %v, want %v", u, got, want)
+		}
+	}
+	for u, want := range map[string]bool{
+		"https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate": true,
+		"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent":       true,
+		"https://www.youtube.com/youtubei/v1/player":                                                     true,
+		"https://www.youtube.com/s/desktop/app.js":                                                       false,
+	} {
+		if got := isGeminiOrHeavyAPI(u, http.MethodPost); got != want {
+			t.Errorf("isGeminiOrHeavyAPI(%s, POST) = %v, want %v", u, got, want)
+		}
+	}
+}
+
+func TestMacFastPathAndFallbackOnOldScript(t *testing.T) {
+	secret := "st_mac_test"
+	var seenMac, seenEnc atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var outer gasOuterEnvelope
+		if err := json.NewDecoder(r.Body).Decode(&outer); err != nil {
+			t.Errorf("decode outer: %v", err)
+			return
+		}
+		if s, ok := outer.Enc.(string); ok && s == "mac" {
+			seenMac.Add(1)
+			okFalse := false
+			_ = json.NewEncoder(w).Encode(gasResponseEnvelope{Ok: &okFalse, Error: "invalid_auth_or_encryption"})
+			return
+		}
+		seenEnc.Add(1)
+		raw, _ := base64.StdEncoding.DecodeString(outer.Data)
+		plain, err := DecryptStreamHmac(raw, secret)
+		if err != nil {
+			t.Errorf("decrypt fallback: %v", err)
+			return
+		}
+		var req gasRequestEnvelope
+		if err := json.Unmarshal(plain, &req); err != nil {
+			t.Errorf("unmarshal inner: %v", err)
+			return
+		}
+		if !req.NoGz || req.GzBody || req.FollowRedirects {
+			t.Errorf("unexpected tg flags: nogz=%v gzBody=%v follow=%v", req.NoGz, req.GzBody, req.FollowRedirects)
+		}
+		inner := `{"ok":true,"status":200,"bodyB64":"` + base64.StdEncoding.EncodeToString([]byte("tg-ok")) + `"}`
+		ok := true
+		_ = json.NewEncoder(w).Encode(gasResponseEnvelope{Ok: &ok, Enc: false, Comp: "none", Data: base64.StdEncoding.EncodeToString([]byte(inner))})
+	}))
+	defer srv.Close()
+
+	pool := NewRelayPool([]NodeConfig{{Name: "tg", URL: srv.URL, Secret: secret}}, false)
+	defer pool.Close()
+
+	st, _, body, err := pool.Do(context.Background(), "https://venus.web.telegram.org/apiw1", http.MethodPost, map[string]string{"Content-Type": "application/octet-stream"}, []byte{1, 2, 3, 4})
+	if err != nil || st != 200 || string(body) != "tg-ok" {
+		t.Fatalf("first call failed: st=%d body=%q err=%v", st, body, err)
+	}
+	if seenMac.Load() != 1 || seenEnc.Load() != 1 {
+		t.Fatalf("expected 1 mac + 1 fallback enc, got mac=%d enc=%d", seenMac.Load(), seenEnc.Load())
+	}
+	// Second call should remember mac is unsupported and go straight to enc:true
+	st, _, body, err = pool.Do(context.Background(), "https://venus.web.telegram.org/apiw1", http.MethodPost, map[string]string{"Content-Type": "application/octet-stream"}, []byte{5, 6, 7, 8})
+	if err != nil || st != 200 || string(body) != "tg-ok" {
+		t.Fatalf("second call failed: st=%d body=%q err=%v", st, body, err)
+	}
+	if seenMac.Load() != 1 || seenEnc.Load() != 2 {
+		t.Fatalf("expected mac disabled on 2nd call, got mac=%d enc=%d", seenMac.Load(), seenEnc.Load())
+	}
+}
+
+func TestBoundedCertCache(t *testing.T) {
+	caDER, keyPKCS8, err := GenerateEphemeralCA()
+	if err != nil {
+		t.Fatalf("GenerateEphemeralCA: %v", err)
+	}
+	ca, err := ParseCA(caDER, keyPKCS8)
+	if err != nil {
+		t.Fatalf("ParseCA: %v", err)
+	}
+	for i := 0; i < maxCachedCerts+5; i++ {
+		host := "h" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)%10)) + string(rune('0'+(i/260)%10)) + ".example.com"
+		if _, err := ca.CertForHost(host); err != nil {
+			t.Fatalf("CertForHost(%s): %v", host, err)
+		}
+	}
+	ca.mu.Lock()
+	n := len(ca.cache)
+	ca.mu.Unlock()
+	if n > maxCachedCerts {
+		t.Fatalf("cert cache exceeded cap: %d > %d", n, maxCachedCerts)
 	}
 }

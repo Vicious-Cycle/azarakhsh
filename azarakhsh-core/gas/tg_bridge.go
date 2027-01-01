@@ -70,29 +70,27 @@ func newTgBridgeState() *tgBridgeState {
 	}
 }
 
+// acquireSlot aligns Telegram concurrency with nodeMaxInflight (6 per Apps Script deployment)
+// to prevent "invoked too many times" / HTTP 429 storms while reserving slots for small fast packets.
 func (st *tgBridgeState) acquireSlot(ctx context.Context, nodeCount int, isFastPacket bool) bool {
 	if nodeCount < 1 {
 		nodeCount = 1
 	}
-	baseLimit := 12
-	reserve := 4
-	if nodeCount >= 2 && nodeCount <= 3 {
-		baseLimit = 16 * nodeCount
-		reserve = 6
-	} else if nodeCount >= 4 {
-		baseLimit = 18 * nodeCount
-		if baseLimit > 168 {
-			baseLimit = 168
-		}
-		reserve = 8
+	baseLimit := nodeMaxInflight * nodeCount
+	if baseLimit > 36 {
+		baseLimit = 36
+	}
+	reserve := 2
+	if nodeCount >= 2 {
+		reserve = 3
 	}
 
 	for {
 		limit := int32(baseLimit)
 		if isFastPacket {
 			lp := st.activeLongPolls.Load()
-			if lp > 3 {
-				lp = 3
+			if lp > 2 {
+				lp = 2
 			}
 			limit += lp
 		} else {
@@ -108,7 +106,7 @@ func (st *tgBridgeState) acquireSlot(ctx context.Context, nodeCount int, isFastP
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(5 * time.Millisecond):
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }
@@ -130,8 +128,7 @@ func isTelegramTarget(host string, _ int) bool {
 	if strings.HasSuffix(h, ".telegram.org") || h == "telegram.org" || strings.HasSuffix(h, ".t.me") {
 		return true
 	}
-	if strings.HasPrefix(h, "149.154.") || strings.HasPrefix(h, "91.108.") || strings.HasPrefix(h, "95.161.") ||
-		strings.HasPrefix(h, "91.105.192.") || strings.HasPrefix(h, "185.76.151.") {
+	if isTelegramDCIp(h) {
 		return true
 	}
 	if strings.HasPrefix(h, "2001:b28:f23") || strings.HasPrefix(h, "2001:67c:4e8:") {
@@ -398,9 +395,9 @@ func (s *SocksServer) handleTelegramObfuscated(conn net.Conn, targetHost string,
 	var transientFails atomic.Int32
 	var wg sync.WaitGroup
 
-	sessionPermits := 8
-	if info.isMedia && len(s.pool.nodes) <= 1 {
-		sessionPermits = 4
+	sessionPermits := 4
+	if len(s.pool.nodes) >= 2 && !info.isMedia {
+		sessionPermits = 6
 	}
 	sem := make(chan struct{}, sessionPermits)
 
@@ -482,6 +479,11 @@ func (s *SocksServer) handleTelegramObfuscated(conn net.Conn, targetHost string,
 
 			replies, was404 := s.relayTgDualMethod(ctx, info.dcID, ep, pkt, seq)
 			if replies == nil && !was404 && ctx.Err() == nil {
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-ctx.Done():
+					return
+				}
 				replies, was404 = s.relayTgDualMethod(ctx, info.dcID, ep, pkt, seq)
 			}
 
@@ -536,9 +538,13 @@ func (s *SocksServer) relayTgDualMethod(ctx context.Context, dcID int, ep tgDcEn
 		"Accept":       "*/*",
 	}
 
+	all404 := true
+	tried := 0
+
 	for _, m := range order {
 		switch m {
 		case tgMethodApiw1:
+			tried++
 			st, _, body, err := s.pool.Do(ctx, "https://"+ep.webHost+"/apiw1", "POST", headers, payload)
 			if (err != nil || st == 404) && ep.mainHost != "" && st == 404 {
 				st, _, body, err = s.pool.Do(ctx, "https://"+ep.mainHost+"/apiw1", "POST", headers, payload)
@@ -553,16 +559,20 @@ func (s *SocksServer) relayTgDualMethod(ctx context.Context, dcID int, ep tgDcEn
 				return [][]byte{body}, false
 			}
 			is404 := err == nil && st == 404
-			if !is404 && hasPref && pref == tgMethodApiw1 {
-				return nil, false
+			if !is404 {
+				all404 = false
+				if hasPref && pref == tgMethodApiw1 {
+					return nil, false
+				}
 			}
 		case tgMethodApiHttpFull:
 			s.tg.mu.Lock()
 			inCooldown := time.Now().Before(s.tg.apiHttpCooldown[dcID])
 			s.tg.mu.Unlock()
 			if inCooldown {
-				return nil, true
+				continue
 			}
+			tried++
 			fullBody := encodeFullPacket(payload, seqNo)
 			st, _, body, err := s.pool.Do(ctx, "http://"+ep.ip+"/api", "POST", headers, fullBody)
 			if err == nil && st >= 200 && st < 300 {
@@ -578,7 +588,8 @@ func (s *SocksServer) relayTgDualMethod(ctx context.Context, dcID int, ep tgDcEn
 				if ok {
 					return pkts, false
 				}
-				return nil, false
+				all404 = false
+				continue
 			}
 			if err == nil && st == 404 {
 				s.tg.mu.Lock()
@@ -592,11 +603,12 @@ func (s *SocksServer) relayTgDualMethod(ctx context.Context, dcID int, ep tgDcEn
 				}
 				s.tg.apiHttpCooldown[dcID] = time.Now().Add(cd)
 				s.tg.mu.Unlock()
-				return nil, true
+				continue
 			}
+			all404 = false
 		}
 	}
-	return nil, false
+	return nil, tried > 0 && all404
 }
 
 type prefixConn struct {

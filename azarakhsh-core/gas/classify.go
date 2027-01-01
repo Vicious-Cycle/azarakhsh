@@ -12,15 +12,56 @@ func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 }
 
+// isTelegramDCIp reports known Telegram DC IPv4 prefixes used for the HTTP /api fallback.
+func isTelegramDCIp(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasPrefix(h, "149.154.") ||
+		strings.HasPrefix(h, "91.108.") ||
+		strings.HasPrefix(h, "95.161.") ||
+		strings.HasPrefix(h, "91.105.192.") ||
+		strings.HasPrefix(h, "185.76.151.")
+}
+
 // isTelegramWebRPC is true for Telegram Web's MTProto-over-HTTP calls (web.telegram.org/apiw1 and DC "/api").
-// They are binary POSTs that may long-poll for ~25 s: never cached, never batched.
+// They are binary POSTs that may long-poll for ~25 s: never cached, never batched, never hedged, and use
+// the MAC-only fast path with nogz=true.
 func isTelegramWebRPC(targetURL string) bool {
 	l := strings.ToLower(targetURL)
-	if !strings.Contains(l, ".telegram.org/") {
+	p := strings.SplitN(l, "?", 2)[0]
+	if strings.Contains(l, ".telegram.org/") {
+		return strings.Contains(p, "/apiw") || strings.HasSuffix(p, "/api")
+	}
+	if strings.HasSuffix(p, "/api") {
+		if u, err := url.Parse(l); err == nil {
+			return isTelegramDCIp(u.Hostname())
+		}
+	}
+	return false
+}
+
+// isGeminiOrHeavyAPI identifies long-running AI/API calls (Gemini, YouTube InnerTube, Google AI Studio)
+// that should never be hedged (to avoid doubling Apps Script quota usage on slow generations).
+func isGeminiOrHeavyAPI(targetURL, method string) bool {
+	if !strings.EqualFold(method, http.MethodPost) {
 		return false
 	}
-	p := strings.SplitN(l, "?", 2)[0]
-	return strings.Contains(p, "/apiw") || strings.HasSuffix(p, "/api")
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	p := strings.ToLower(u.Path)
+	switch {
+	case h == "gemini.google.com" || strings.HasSuffix(h, ".gemini.google.com"):
+		return true
+	case h == "generativelanguage.googleapis.com" || h == "bard.google.com" || h == "aistudio.google.com":
+		return true
+	case strings.HasSuffix(h, "clients6.google.com") && (strings.Contains(p, "generate") || strings.Contains(p, "batchexecute") || strings.Contains(p, "stream")):
+		return true
+	case (h == "www.youtube.com" || h == "m.youtube.com" || h == "youtubei.googleapis.com") && strings.Contains(p, "/youtubei/"):
+		return true
+	}
+	return false
 }
 
 // relayRequest is one HTTP request on its way to Apps Script.

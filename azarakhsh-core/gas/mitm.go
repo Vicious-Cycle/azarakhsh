@@ -18,12 +18,17 @@ import (
 	"time"
 )
 
+const maxCachedCerts = 256
+
 // CA holds the MitmCa root certificate and private key loaded from Android's filesDir.
 type CA struct {
 	cert    *x509.Certificate
 	key     crypto.Signer
 	leafKey *rsa.PrivateKey
-	cache   sync.Map // host -> *tls.Certificate
+
+	mu    sync.Mutex
+	cache map[string]*tls.Certificate
+	order []string
 }
 
 // LoadCA reads DER X.509 certificate and PKCS#8 private key files written by MitmCa.kt.
@@ -61,18 +66,24 @@ func ParseCA(certDER, keyPKCS8 []byte) (*CA, error) {
 		cert:    cert,
 		key:     signer,
 		leafKey: leafKey,
+		cache:   make(map[string]*tls.Certificate, 32),
+		order:   make([]string, 0, 32),
 	}, nil
 }
 
 // CertForHost returns a cached or newly signed leaf TLS certificate for host (with HTTP/2 + HTTP/1.1 ALPN).
+// The cache is bounded to maxCachedCerts entries so long browsing sessions keep memory flat on mobile.
 func (ca *CA) CertForHost(host string) (*tls.Certificate, error) {
 	clean := strings.TrimSpace(strings.ToLower(host))
 	if clean == "" {
 		clean = "localhost"
 	}
-	if v, ok := ca.cache.Load(clean); ok {
-		return v.(*tls.Certificate), nil
+	ca.mu.Lock()
+	if v, ok := ca.cache[clean]; ok {
+		ca.mu.Unlock()
+		return v, nil
 	}
+	ca.mu.Unlock()
 
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
 	if err != nil {
@@ -104,7 +115,18 @@ func (ca *CA) CertForHost(host string) (*tls.Certificate, error) {
 		Certificate: [][]byte{der, ca.cert.Raw},
 		PrivateKey:  ca.leafKey,
 	}
-	ca.cache.Store(clean, tlsCert)
+
+	ca.mu.Lock()
+	if _, exists := ca.cache[clean]; !exists {
+		if len(ca.order) >= maxCachedCerts {
+			evict := ca.order[0]
+			ca.order = ca.order[1:]
+			delete(ca.cache, evict)
+		}
+		ca.cache[clean] = tlsCert
+		ca.order = append(ca.order, clean)
+	}
+	ca.mu.Unlock()
 	return tlsCert, nil
 }
 

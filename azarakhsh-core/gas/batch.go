@@ -15,9 +15,10 @@ import (
 // (action "batch" -> UrlFetchApp.fetchAll), which is both faster and a fraction of the daily invocation quota.
 // Anything that goes wrong inside a batch falls back to the normal single-request path (with its failover).
 const (
-	batchWindow   = 30 * time.Millisecond
-	batchMaxItems = 8
+	batchWindow   = 45 * time.Millisecond
+	batchMaxItems = 12
 	batchOffFor   = 30 * time.Minute
+	warmIdleLimit = 10 * time.Minute
 )
 
 type batchItem struct {
@@ -126,7 +127,7 @@ func (p *RelayPool) runBatch(items []*batchItem) {
 	var resp *gasResponseEnvelope
 	var n int
 	for _, idx := range order {
-		r, rn, err := p.callNode(context.Background(), idx, comp, label)
+		r, rn, err := p.callNode(context.Background(), idx, raw, comp, label, false)
 		if err != nil {
 			if strings.Contains(err.Error(), "missing_url") { // deployed script predates the batch action
 				p.batchOffUntil.Store(time.Now().Add(batchOffFor).UnixNano())
@@ -189,8 +190,8 @@ func (p *RelayPool) Warm() {
 	}
 }
 
-// keepWarm re-pings idle deployments every 3 minutes so their connections do not go cold between page loads,
-// and writes a one-line relay summary to the log every minute (it ends up in the exported diagnostic log).
+// keepWarm re-pings deployments every 5 minutes ONLY while the pool has been active recently,
+// so idle apps burn zero background Apps Script invocations. Also writes a one-line relay summary every minute.
 func (p *RelayPool) keepWarm() {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -200,8 +201,11 @@ func (p *RelayPool) keepWarm() {
 		select {
 		case <-t.C:
 			tick++
-			if tick%3 == 0 {
-				p.Warm()
+			if tick%5 == 0 {
+				lastAct := p.lastActivity.Load()
+				if lastAct > 0 && time.Since(time.Unix(0, lastAct)) < warmIdleLimit {
+					p.Warm()
+				}
 			}
 			cur := p.stats.snapshot()
 			if cur.Requests != last.Requests {
