@@ -42,17 +42,27 @@ object TgxBridge {
     const val FLAG_GAP = 8
     private const val HDR = 17
 
-    private const val UP_CHUNK = 128 * 1024
-    private const val DN_MAX = 1024 * 1024  // unified v14 worker supports 1 MB replies: halves GAS requests on downloads
-    private const val POLL_ACTIVE_MS = 18_000
+    private const val UP_CHUNK = 256 * 1024
+    private const val DN_MAX = 1024 * 1024  // unified v14 worker supports 1 MB replies
+    private const val POLL_ACTIVE_MS = 22_000
     private const val POLL_IDLE_MS = 25_000
+    private const val UP_COALESCE_MS = 130L           // merge rapid small MTProto ACKs/frames into 1 GAS call
+    private const val UP_IMMEDIATE_BYTES = 24 * 1024  // flush immediately if >= 24 KB is queued
+    private const val UP_PIGGYBACK_WAIT_MS = 350      // piggyback quick RPC replies onto small uploads
+    private const val POLL_BURST_SMALL_MS = 180L      // let worker buffer a bigger chunk before next poll
+    private const val POLL_BURST_LARGE_MS = 90L
+    private const val POLL_IDLE_GAP_MS = 2_500L       // pause between empty idle polls
+    private const val TG_SOFT_SESSION_CAP = 6         // reap extra idle background Telegram sockets (>6)
+    private const val IDLE_REAP_MS = 55_000L
+    private const val GENERIC_IDLE_REAP_MS = 45_000L
     private const val MAX_CONSECUTIVE_FAILS = 6
     private const val SLOTS_PER_NODE = 20
     private const val SLOTS_MAX = 150
 
-    private const val GENERIC_MAX_SESSIONS = 20
+    private const val GENERIC_MAX_SESSIONS = 12
     private val inFlight = AtomicInteger(0)
     private val genericSessions = AtomicInteger(0)
+    private val activeTgSessions = AtomicInteger(0)
     private val rnd = SecureRandom()
 
     class Reply(val flags: Int, val upAck: Long, val dnStart: Long, val data: ByteArray)
@@ -176,6 +186,7 @@ object TgxBridge {
 
         @Synchronized fun ackedOffset(): Long = acked
         @Synchronized fun hasPending(): Boolean = total > acked
+        @Synchronized fun pendingBytes(): Long = (total - acked).coerceAtLeast(0L)
 
         /** Atomic (offset, bytes) snapshot so the offset always matches the bytes even if an ack lands meanwhile. */
         @Synchronized fun snapshot(max: Int): Pair<Long, ByteArray> {
@@ -261,6 +272,8 @@ object TgxBridge {
                 TunnelStats.inc("tgx.genericRejected")
                 return@withContext false
             }
+        } else {
+            activeTgSessions.incrementAndGet()
         }
         try {
         val low = generic
@@ -386,7 +399,7 @@ object TgxBridge {
                     clientEof.set(true)
                     wake.trySend(Unit)
                 }
-                // buffer -> worker (sequential, batched: everything that piled up during one call goes in the next)
+                // buffer -> worker (coalesced: merges bursts of small frames into 1 GAS call + piggybacks quick replies)
                 val senderJob = launch(Dispatchers.IO) {
                     try {
                         while (!finished.isCompleted) {
@@ -399,8 +412,17 @@ object TgxBridge {
                                 wake.receive()
                                 continue
                             }
+                            // Coalesce rapid small writes (pings, ACKs, handshake frames) for up to 130ms
+                            val coalesceDeadline = System.currentTimeMillis() + UP_COALESCE_MS
+                            while (!finished.isCompleted && !clientEof.get() && up.pendingBytes() < UP_IMMEDIATE_BYTES) {
+                                val rem = coalesceDeadline - System.currentTimeMillis()
+                                if (rem <= 0L) break
+                                delay(minOf(25L, rem))
+                            }
                             val (uo, chunk) = up.snapshot(UP_CHUNK)
-                            val r = exchange(uo, chunk, 0)
+                            if (chunk.isEmpty()) continue
+                            val piggyWait = if (chunk.size < 16 * 1024) UP_PIGGYBACK_WAIT_MS else 0
+                            val r = exchange(uo, chunk, piggyWait)
                             if (r == null) delay(300L * fails.get().coerceAtLeast(1))
                             handle(r, "send")
                         }
@@ -411,14 +433,40 @@ object TgxBridge {
                         finished.complete(Unit)
                     }
                 }
-                // worker -> client (always one long-poll outstanding)
+                // worker -> client (eco long-poll: burst pacing + idle secondary-session reaping)
                 val pollerJob = launch(Dispatchers.IO) {
                     try {
                         while (!finished.isCompleted) {
-                            val idle = System.currentTimeMillis() - lastActivity.get() > 30_000L
+                            val silentMs = System.currentTimeMillis() - lastActivity.get()
+                            // Reap silent generic sessions or excess background Telegram sockets (>6) to stop idle GAS burn
+                            if (!up.hasPending()) {
+                                if (generic && silentMs > GENERIC_IDLE_REAP_MS) {
+                                    endReason.set("genericIdleReap")
+                                    finished.complete(Unit)
+                                    break
+                                }
+                                if (!generic && silentMs > IDLE_REAP_MS && activeTgSessions.get() > TG_SOFT_SESSION_CAP) {
+                                    endReason.set("tgIdleReap")
+                                    finished.complete(Unit)
+                                    break
+                                }
+                            }
+                            val idle = silentMs > 25_000L
                             val r = exchange(up.ackedOffset(), ByteArray(0), if (idle) POLL_IDLE_MS else POLL_ACTIVE_MS)
-                            if (r == null) delay(300L * fails.get().coerceAtLeast(1))
-                            handle(r, "poll")
+                            if (r == null) {
+                                delay(350L * fails.get().coerceAtLeast(1))
+                                handle(null, "poll")
+                                continue
+                            }
+                            val gotBytes = r.data.size
+                            val done = handle(r, "poll")
+                            if (!done && !finished.isCompleted) {
+                                when {
+                                    gotBytes >= 64 * 1024 -> delay(POLL_BURST_LARGE_MS)
+                                    gotBytes > 0 -> delay(POLL_BURST_SMALL_MS)
+                                    idle -> delay(POLL_IDLE_GAP_MS)
+                                }
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -435,17 +483,19 @@ object TgxBridge {
         } catch (_: Exception) {
         } finally {
             runCatching { clientIn.close() }
-            // best effort: tell the Worker to drop the socket (not awaited by the client)
-            if (!engine.tunnelStopping) runCatching {
+            // Skip extra close GAS call when worker already signaled EOF/NOSESS/ERR
+            val reasonNow = endReason.get()
+            val workerAlreadyClosed = reasonNow.contains("EOF") || reasonNow.contains("NOSESS") || reasonNow.contains("ERR")
+            if (!engine.tunnelStopping && !workerAlreadyClosed) runCatching {
                 withContext(kotlinx.coroutines.NonCancellable) {
                     kotlinx.coroutines.withTimeoutOrNull(5_000L) { call(engine, base, secret, "c?sid=$sid", null, low) }
                 }
             }
-            TunnelLogger.d(LogCategory.GAS, "TGX-END", "نشست TGX بسته شد", "sid=$sid host=$targetHost:$targetPort reason=${endReason.get()} tx=${txTotal.get()} rx=$rx")
+            TunnelLogger.d(LogCategory.GAS, "TGX-END", "نشست TGX بسته شد", "sid=$sid host=$targetHost:$targetPort reason=$reasonNow tx=${txTotal.get()} rx=$rx")
         }
         true
         } finally {
-            if (generic) genericSessions.decrementAndGet()
+            if (generic) genericSessions.decrementAndGet() else activeTgSessions.decrementAndGet()
         }
     }
 }

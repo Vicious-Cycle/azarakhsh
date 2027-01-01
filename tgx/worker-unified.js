@@ -161,8 +161,17 @@ class TgxRawSession {
         this.waiters.push(fin);
         setTimeout(fin, waitMs);
       });
-      if (!this.eof && waitMs >= 5000 && (this.dnEnd - dnAck) > 0 && (this.dnEnd - dnAck) < 32768) {
-        await new Promise((r) => setTimeout(r, 55));
+      if (!this.eof && waitMs >= 5000 && (this.dnEnd - dnAck) > 0 && (this.dnEnd - dnAck) < 262144) {
+        // Adaptive coalescing: batch consecutive download chunks up to 256 KB / 220 ms while keeping chat snappy (~70 ms)
+        const deadline = Date.now() + 220;
+        let lastLen = this.dnEnd - dnAck;
+        let quietTicks = 0;
+        while (!this.eof && (this.dnEnd - dnAck) < 262144 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 35));
+          const curLen = this.dnEnd - dnAck;
+          if (curLen > lastLen) { lastLen = curLen; quietTicks = 0; }
+          else if (++quietTicks >= 2) break;
+        }
       }
     }
     const data = this.collect(dnAck, max);

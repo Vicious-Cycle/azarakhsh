@@ -432,6 +432,93 @@ fun DashboardScreen(
                     }
                 }
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val tgBridgeOn = settings.tgHybridEnabled
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .iosPressScale(
+                            pressedScale = 0.96f,
+                            haptic = true,
+                            onClick = {
+                                val next = !tgBridgeOn
+                                onToggleTgHybrid(next)
+                                onShowMessage(
+                                    if (next) "پل ترکیبی TGX (حالت کم‌مصرف) روشن شد"
+                                    else "پل ترکیبی TGX خاموش شد (فقط اسکریپت گوگل خالص)"
+                                )
+                            }
+                        ),
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (tgBridgeOn) EmeraldPrimary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+                    shadowElevation = cardElevation,
+                    border = BorderStroke(
+                        0.8.dp,
+                        if (tgBridgeOn) EmeraldPrimary else MaterialTheme.colorScheme.outlineVariant
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = if (tgBridgeOn) "پل TGX (روشن • کم‌مصرف)" else "پل TGX (خاموش)",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (tgBridgeOn) EmeraldPrimary else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                val tgAllOn = settings.tgHybridEnabled && settings.tgHybridAllTraffic
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .iosPressScale(
+                            pressedScale = 0.96f,
+                            haptic = true,
+                            onClick = {
+                                if (!settings.tgHybridEnabled) {
+                                    onToggleTgHybrid(true)
+                                    onToggleTgHybridAllTraffic(true)
+                                    onShowMessage("پل TGX و عبور کل ترافیک روشن شد")
+                                } else {
+                                    val nextAll = !settings.tgHybridAllTraffic
+                                    onToggleTgHybridAllTraffic(nextAll)
+                                    onShowMessage(
+                                        if (nextAll) "همه ترافیک روی پل TGX فعال شد"
+                                        else "پل TGX فقط برای تلگرام و جمنای (کم‌مصرف‌تر)"
+                                    )
+                                }
+                            }
+                        ),
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (tgAllOn) CyanSecondary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+                    shadowElevation = cardElevation,
+                    border = BorderStroke(
+                        0.8.dp,
+                        if (tgAllOn) CyanSecondary else MaterialTheme.colorScheme.outlineVariant
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = if (tgAllOn) "کل ترافیک TGX (روشن)" else "کل ترافیک TGX (خاموش)",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (tgAllOn) CyanSecondary else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
             Text(
                 text = if (!settings.vpnModeEnabled)
                     "VPN خاموش است • فقط پروکسی 127.0.0.1:10808 روشن می‌شود"
