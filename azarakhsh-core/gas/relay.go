@@ -470,7 +470,7 @@ func (p *RelayPool) callNodeOnce(ctx context.Context, idx int, plainBytes, compB
 
 func isQuotaError(msg string) bool {
 	l := strings.ToLower(msg)
-	return strings.Contains(l, "too many times") || strings.Contains(l, "quota") || strings.Contains(l, "limit exceeded")
+	return strings.Contains(l, "too many times") || strings.Contains(l, "quota") || strings.Contains(l, "limit exceeded") || strings.Contains(l, "به دفعات زیاد") || strings.Contains(l, "فراخوان شده") || strings.Contains(l, ":urlfetch")
 }
 
 // finishEnvelope turns a decoded response envelope into status / headers / body.

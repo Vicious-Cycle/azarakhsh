@@ -184,11 +184,7 @@ class ScriptVpnService : VpnService() {
             }
             val vlessActive = servers.firstOrNull {
                 it.isParallelActive && it.endpointType == com.example.data.model.EndpointType.VLESS
-            } ?: if (!hasGasNodes && settings.protocol != com.example.data.model.TunnelProtocol.GAS_PARALLEL) {
-                servers.firstOrNull {
-                    it.isParallelActive && it.endpointType == com.example.data.model.EndpointType.CF_WORKER_WS
-                }
-            } else null
+            }
             val wgActive = servers.firstOrNull {
                 it.isParallelActive && it.endpointType == com.example.data.model.EndpointType.WIREGUARD
             }
@@ -288,6 +284,22 @@ class ScriptVpnService : VpnService() {
                     .ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
                 else -> listOf(if (effectiveDoh) "1.1.1.1" else "8.8.8.8")
             }
+            // Start Go GAS/tg-bridge engine in BOTH VPN mode and Proxy-Only mode (vpnModeEnabled == false)
+            // so Telegram / browsers connecting to 127.0.0.1:10808 get full Go speed even with VPN OFF.
+            if (!willUseNativeGoCore) {
+                val gasNodesForProxy = servers.filter { it.isParallelActive && it.endpointType == com.example.data.model.EndpointType.GAS_SCRIPT }
+                if (gasNodesForProxy.isNotEmpty()) {
+                    val localPort = socksServer?.boundPort?.takeIf { it > 0 } ?: settings.localSocksPort
+                    com.example.network.GoTunProcessManager.start(
+                        context = applicationContext,
+                        socksPort = localPort,
+                        mtu = tunMtu,
+                        gasNodes = gasNodesForProxy,
+                        settings = settings
+                    )
+                }
+            }
+
             if (settings.vpnModeEnabled) {
                 val hasFullTunnelProtocol = wgActive != null || vlessActive != null || azActive || dnsttActive != null ||
                     servers.any { it.isParallelActive && (it.endpointType == com.example.data.model.EndpointType.CF_WORKER_WS || it.endpointType == com.example.data.model.EndpointType.HYBRID_BRIDGE) } ||
@@ -319,18 +331,7 @@ class ScriptVpnService : VpnService() {
                     azActive && com.example.network.AzarakhshProcessManager.isRunning() ->
                         com.example.network.AzarakhshProcessManager.SOCKS_PORT
                     else -> {
-                        val localPort = socksServer?.boundPort?.takeIf { it > 0 } ?: settings.localSocksPort
-                        val gasNodes = servers.filter { it.isParallelActive && it.endpointType == com.example.data.model.EndpointType.GAS_SCRIPT }
-                        if (gasNodes.isNotEmpty()) {
-                            com.example.network.GoTunProcessManager.start(
-                                context = applicationContext,
-                                socksPort = localPort,
-                                mtu = tunMtu,
-                                gasNodes = gasNodes,
-                                settings = settings
-                            )
-                        }
-                        localPort
+                        socksServer?.boundPort?.takeIf { it > 0 } ?: settings.localSocksPort
                     }
                 }
                 val hevStarted = com.example.network.HevTunManager.start(

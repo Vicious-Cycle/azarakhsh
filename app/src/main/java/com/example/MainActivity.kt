@@ -450,16 +450,12 @@ fun ScriptTunnelApp(
                                     onToggleVpnMode = vm::toggleVpnMode,
                                     isCaInstalled = vm.isMitmCaInstalled.collectAsStateWithLifecycle().value,
                                     onInstallCa = {
-                                        val launched = runCatching {
-                                            context.startActivity(vm.createCaInstallIntent())
-                                            true
-                                        }.getOrDefault(false) || vm.createCaInstallCandidates().any { cand ->
-                                            runCatching { context.startActivity(cand); true }.getOrDefault(false)
-                                        }
-                                        if (launched) {
-                                            vm.showMessage("صفحه نصب گواهی CA باز شد؛ پس از نصب به اپ برگردید.")
-                                        } else {
-                                            vm.showMessage("از تنظیمات گوشی ← امنیت ← نصب گواهی CA اقدام کنید.", isError = true)
+                                        vm.exportCaForManualInstall { ok ->
+                                            if (ok) {
+                                                vm.showMessage("گواهی ScriptTunnel-CA.crt در پوشه Downloads ذخیره شد. از تنظیمات گوشی ← امنیت ← نصب گواهی ← گواهی CA نصب کنید.")
+                                            } else {
+                                                vm.showMessage("خطا در ذخیره گواهی در پوشه Downloads", isError = true)
+                                            }
                                         }
                                     },
                                     onNavigateToServers = { currentTab = AppTab.SERVERS },

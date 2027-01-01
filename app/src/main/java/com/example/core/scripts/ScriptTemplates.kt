@@ -82,9 +82,30 @@ function doPost(e) {
 
     const req = JSON.parse(Utilities.newBlob(payloadBytes).getDataAsString("UTF-8"));
 
-    // Action 1: DNS-over-HTTPS Query
+    // Action 1: DNS-over-HTTPS Query (with free CacheService cache to save UrlFetchApp quota)
     if (req.action === "doh" && req.dnsB64) {
       const dnsWire = Utilities.base64Decode(req.dnsB64);
+      let cacheKey = null;
+      let cache = null;
+      try {
+        if (dnsWire.length > 12) {
+          cache = CacheService.getScriptCache();
+          cacheKey = "doh_" + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, dnsWire.slice(2)));
+          const hit = cache.get(cacheKey);
+          if (hit) {
+            const cachedBytes = Utilities.base64Decode(hit);
+            if (cachedBytes.length >= 2) {
+              cachedBytes[0] = dnsWire[0];
+              cachedBytes[1] = dnsWire[1];
+            }
+            return respondEncrypted({
+              ok: true,
+              status: 200,
+              dnsB64: Utilities.base64Encode(cachedBytes)
+            });
+          }
+        }
+      } catch (cacheErr) {}
       const dohRes = UrlFetchApp.fetch("https://dns.google/dns-query", {
         method: "post",
         contentType: "application/dns-message",
@@ -92,10 +113,17 @@ function doPost(e) {
         payload: dnsWire,
         muteHttpExceptions: true
       });
+      const dohBytes = dohRes.getContent();
+      const dohCode = dohRes.getResponseCode();
+      try {
+        if (cache && cacheKey && dohCode === 200 && dohBytes.length >= 12 && dohBytes.length < 4096) {
+          cache.put(cacheKey, Utilities.base64Encode(dohBytes), 600);
+        }
+      } catch (cachePutErr) {}
       return respondEncrypted({
         ok: true,
-        status: dohRes.getResponseCode(),
-        dnsB64: Utilities.base64Encode(dohRes.getContent())
+        status: dohCode,
+        dnsB64: Utilities.base64Encode(dohBytes)
       });
     }
 

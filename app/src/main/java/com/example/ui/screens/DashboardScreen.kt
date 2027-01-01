@@ -355,12 +355,14 @@ fun DashboardScreen(
             }
         }
 
-        // 4. Live Speed Sparkline + Real Payload vs Obfuscation Overhead Breakdown
+        // 4. Quick Controls: Real Proxy Mode Toggle (VPN Off / SOCKS5 On) + Save CA to Downloads
         item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val proxyModeOn = !settings.vpnModeEnabled
                 Surface(
                     modifier = Modifier
                         .weight(1f)
@@ -368,33 +370,32 @@ fun DashboardScreen(
                             pressedScale = 0.96f,
                             haptic = true,
                             onClick = {
-                                val tgUri = Uri.parse("tg://socks?server=127.0.0.1&port=10808")
-                                val opened = runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, tgUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                    true
-                                }.getOrDefault(false)
-                                if (opened) {
-                                    onShowMessage("در حال باز کردن پروکسی محلی تلگرام (127.0.0.1:10808)")
+                                val nextVpn = !settings.vpnModeEnabled
+                                onToggleVpnMode(nextVpn)
+                                if (nextVpn) {
+                                    onShowMessage("حالت VPN فعال شد" + if (isConnected) " (برای اعمال دوباره وصل شوید)" else "")
                                 } else {
-                                    clipboard.setText(AnnotatedString("127.0.0.1:10808"))
-                                    onShowMessage("پروکسی SOCKS5 کپی شد: 127.0.0.1:10808")
+                                    onShowMessage("حالت پروکسی (VPN خاموش • SOCKS5 127.0.0.1:10808) فعال شد" + if (isConnected) " (برای اعمال دوباره وصل شوید)" else "")
                                 }
                             }
                         ),
                     shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surface,
+                    color = if (proxyModeOn) CyanSecondary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
                     shadowElevation = cardElevation,
-                    border = BorderStroke(0.6.dp, CyanSecondary.copy(alpha = 0.45f))
+                    border = BorderStroke(
+                        0.8.dp,
+                        if (proxyModeOn) CyanSecondary else MaterialTheme.colorScheme.outlineVariant
+                    )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = "پروکسی تلگرام",
+                            text = if (proxyModeOn) "حالت پروکسی (فعال)" else "حالت پروکسی (خاموش)",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface,
+                            color = if (proxyModeOn) CyanSecondary else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -412,17 +413,17 @@ fun DashboardScreen(
                     color = if (isCaInstalled) AzarakhshSuccess.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
                     shadowElevation = cardElevation,
                     border = BorderStroke(
-                        0.6.dp,
-                        if (isCaInstalled) AzarakhshSuccess.copy(alpha = 0.5f) else AmberWarning.copy(alpha = 0.55f)
+                        0.8.dp,
+                        if (isCaInstalled) AzarakhshSuccess.copy(alpha = 0.5f) else AmberWarning.copy(alpha = 0.6f)
                     )
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = if (isCaInstalled) "گواهی CA نصب است" else "نصب گواهی CA",
+                            text = if (isCaInstalled) "گواهی CA نصب است" else "ذخیره گواهی CA",
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                             color = if (isCaInstalled) AzarakhshSuccess else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -430,6 +431,17 @@ fun DashboardScreen(
                         )
                     }
                 }
+            }
+            Text(
+                text = if (!settings.vpnModeEnabled)
+                    "VPN خاموش است • فقط پروکسی 127.0.0.1:10808 روشن می‌شود"
+                else
+                    "ذخیره گواهی: فایل ScriptTunnel-CA.crt در پوشه Downloads ذخیره می‌شود (تنظیمات ← امنیت ← نصب گواهی CA)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center
+            )
             }
         }
 

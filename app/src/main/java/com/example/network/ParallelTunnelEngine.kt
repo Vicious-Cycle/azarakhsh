@@ -712,7 +712,7 @@ class ParallelTunnelEngine {
         val e = err.lowercase()
         when {
             "short time" in e -> coolDownNode(url, name, 60_000L, err)
-            "too many times" in e || "quota" in e || "bandwidth" in e -> coolDownNode(url, name, 1_800_000L, err)
+            "too many times" in e || "quota" in e || "bandwidth" in e || "به دفعات زیاد" in e || "فراخوان شده" in e || ":urlfetch" in e -> coolDownNode(url, name, 1_800_000L, err)
         }
     }
 
@@ -731,6 +731,8 @@ class ParallelTunnelEngine {
      */
     fun prefetchModuleDeps(baseUrl: String, reqHeaders: Map<String, String>, res: GasRelayResponse) {
         if (isThermalThrottled()) return
+        // Quota guard: skip speculative JS module prefetching when GAS pool is small (<=2 nodes) to preserve 20k/day quota.
+        if (selectOrderedCandidates(EndpointType.GAS_SCRIPT).size <= 2) return
         if (!res.ok || res.statusCode != 200 || res.bodyBytes.isEmpty() || res.bodyBytes.size > 2_500_000) return
         val ct = res.headers.firstOrNull { it.first.equals("content-type", true) }?.second.orEmpty().lowercase()
         if (!ct.contains("javascript")) return
@@ -748,7 +750,7 @@ class ParallelTunnelEngine {
         val text = String(res.bodyBytes, Charsets.UTF_8)
         var launched = 0
         for (m in staticImportRegex.findAll(text)) {
-            if (launched >= 80) break
+            if (launched >= 12) break
             val abs = try { base.resolve(m.groupValues[1]).toString() } catch (e: Exception) { continue }
             if (!abs.startsWith("https://")) continue
             if (!prefetchSeen.add(abs)) continue
@@ -1457,7 +1459,9 @@ class ParallelTunnelEngine {
                                 return@withContext ans
                             }
                         } else {
-                            TunnelLogger.w(LogCategory.DNS_DOH, "DOH-GAS-FAIL", "پاسخ ناموفق DoH از «${node.name}»", outer.optString("error"))
+                            val dohErr = outer.optString("error")
+                            coolDownIfQuota(node.url, node.name, dohErr)
+                            TunnelLogger.w(LogCategory.DNS_DOH, "DOH-GAS-FAIL", "پاسخ ناموفق DoH از «${node.name}»", dohErr)
                         }
                     } else {
                         TunnelLogger.w(LogCategory.DNS_DOH, "DOH-GAS-HTTP", "خطای DoH در «${node.name}»: HTTP ${res.code}")

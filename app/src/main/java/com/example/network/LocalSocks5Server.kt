@@ -319,17 +319,22 @@ class LocalSocks5Server(
             // not MTProto: keep them away from the TGX / MTProto-bridge branches.
             val browserWebTarget = MitmCa.isInAppBrowserActive && !isIpLiteral(targetHost) && isTelegramWebDomain(targetHost)
             val isTg = !browserWebTarget && TgxBridge.isTelegramHost(targetHost)
-            // Priority: pure Google relay (MTProto-over-HTTP bridge through GAS) first; TGX is only the fallback.
+            // Routing priority:
+            // 1) If only Cloudflare Worker is active (no GAS), send all traffic directly over CF WebSocket.
+            // 2) If GAS + CF Worker (TGX) are active with tgHybridEnabled, use TGX (Durable Object) for Telegram first.
+            // 3) If only GAS is active (or tgHybridEnabled is off), use pure GAS MTProto-over-HTTP bridge for Telegram.
+            val cfOnlyMode = wsNodes.isNotEmpty() && gasNodes.isEmpty()
+            val useTgx = !cfOnlyMode && tgxConfigured && targetPort != 25 &&
+                (isTg || (settings.tgHybridAllTraffic && TgxBridge.shouldTunnelGeneric(targetHost, targetPort) && !DirectRoute.shouldGoDirect(null, targetHost)))
             val bridgeCandidate = !browserWebTarget && gasNodes.isNotEmpty() &&
                 MtProtoHttpBridge.isTelegramTarget(targetHost, targetPort)
-            val useMtProtoBridge = bridgeCandidate
-            val useTgx = !useMtProtoBridge && tgxConfigured && targetPort != 25 &&
-                (isTg || (settings.tgHybridAllTraffic && TgxBridge.shouldTunnelGeneric(targetHost, targetPort) && !DirectRoute.shouldGoDirect(null, targetHost)))
+            val useMtProtoBridge = !useTgx && bridgeCandidate
 
             val allWorkersBenched = wsNodes.isNotEmpty() && wsNodes.all { engine.isWorkerCooling(it.url) } &&
                 gasNodes.isNotEmpty() && (targetPort == 80 || (targetPort == 443 && isMitmCaInstalledNow(targetHost)))
 
-            val useWebSocket = !settings.tgHybridEnabled && wsNodes.isNotEmpty() && !allWorkersBenched &&
+            val useWebSocket = wsNodes.isNotEmpty() && !allWorkersBenched &&
+                (cfOnlyMode || !settings.tgHybridEnabled) &&
                 (settings.protocol == TunnelProtocol.CF_WEBSOCKET ||
                     settings.protocol == TunnelProtocol.HYBRID_SMART ||
                     settings.protocol == TunnelProtocol.SOCKS5_LOCAL)
