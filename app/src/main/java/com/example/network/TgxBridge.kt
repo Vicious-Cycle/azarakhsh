@@ -6,33 +6,39 @@ import com.example.core.logging.TunnelStats
 import com.example.data.model.EndpointType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * TGX: raw TCP session tunnel  app -> Google Apps Script (HTTP) -> Cloudflare Worker -> Telegram DC.
+ * TGX: raw TCP session tunnel  app -> Google Apps Script (HTTP) -> Cloudflare Worker -> Telegram DC / AI hosts.
  *
- * Unlike [MtProtoHttpBridge] this does NOT parse MTProto: the Telegram client's own obfuscated2 stream is piped
- * byte for byte, the Worker keeps one real TCP socket per session. Everything uses byte offsets + acks, so a
+ * Unlike [MtProtoHttpBridge] this does NOT parse MTProto: the client's own TCP stream is piped byte for byte,
+ * the Worker keeps one real TCP socket per session (Durable Object). Everything uses byte offsets + acks, so a
  * retried call (any GAS node) can never duplicate or lose data.
  *
- * Calls (all relayed through GAS, see tgx/worker.js):
+ * Calls (all relayed through GAS, see tgx/worker-unified.js):
  *   POST /__tgx/o  open session (+ first upstream bytes)
  *   POST /__tgx/x  send upstream bytes at offset `uo` and fetch downstream bytes from offset `dn` (long-poll `w` ms)
  *   POST /__tgx/c  close
+ *   POST /__tgx/b  binary multi-session batch of concurrent o/x/c operations (v15-unified-do-batch)
  * Reply body: flags(1) | upAck(8, BE) | dnStart(8, BE) | data
  */
 object TgxBridge {
@@ -44,32 +50,70 @@ object TgxBridge {
     private const val HDR = 17
 
     private const val UP_CHUNK = 256 * 1024
-    private const val DN_MAX = 1024 * 1024  // unified v14 worker supports 1 MB replies
+    private const val DN_MAX = 1024 * 1024  // unified v15 worker supports 1 MB replies
     private const val POLL_ACTIVE_MS = 22_000
     private const val POLL_IDLE_MS = 25_000
-    private const val UP_COALESCE_MS = 220L           // merge rapid small MTProto ACKs/frames into 1 GAS call
-    private const val UP_COALESCE_GENERIC_MS = 50L    // interactive HTTPS/Gemini: flush TLS Finished + HTTP/2 immediately
+    private const val UP_COALESCE_MS = 380L           // Telegram: merge rapid MTProto ACKs/pings/requests into 1 GAS call
+    private const val UP_COALESCE_GENERIC_MS = 35L    // Gemini/HTTPS: flush TLS Finished + HTTP/2 HEADERS immediately
     private const val UP_IMMEDIATE_BYTES = 24 * 1024  // flush immediately if >= 24 KB is queued
-    private const val UP_PIGGYBACK_WAIT_MS = 600      // wait up to 600ms on Telegram upload to piggyback reply
-    private const val UP_PIGGYBACK_GENERIC_WAIT_MS = 1_200 // Gemini/HTTPS: wait up to 1.2s so HTTP response rides same call
-    private const val POLL_BURST_SMALL_MS = 350L      // accumulate big downlink chunk + next ACK before next call
-    private const val POLL_BURST_LARGE_MS = 180L
-    private const val POLL_BURST_GENERIC_MS = 40L     // Gemini/HTTPS: stream multi-chunk responses with minimal delay
-    private const val POLL_IDLE_GAP_MS = 3_000L       // pause between empty idle polls (wakes immediately on upload)
-    private const val TG_SOFT_SESSION_CAP = 4         // reap extra idle background Telegram sockets (>4)
-    private const val IDLE_REAP_MS = 45_000L
-    private const val GENERIC_IDLE_REAP_MS = 35_000L
+    private const val UP_PIGGYBACK_WAIT_MS = 750      // Telegram: wait up to 750ms after upload to piggyback reply
+    private const val UP_PIGGYBACK_GENERIC_WAIT_MS = 1_500 // Gemini/HTTPS: wait up to 1.5s so HTTP/2 response rides same call
+    private const val POLL_BURST_SMALL_MS = 600L      // Telegram: non-interruptible pace so ACKs don't trigger 1 call/sec
+    private const val POLL_BURST_LARGE_MS = 250L      // Telegram: let worker coalesce big media chunks (250KB-1MB)
+    private const val POLL_BURST_GENERIC_MS = 25L     // Gemini/HTTPS: stream multi-chunk responses with minimal delay
+    private const val POLL_IDLE_GAP_MS = 3_500L       // pause between empty idle polls (wakes immediately on upload)
+    private const val TG_SOFT_SESSION_CAP = 3         // reap extra idle background Telegram sockets (>3)
+    private const val IDLE_REAP_MS = 30_000L
+    private const val GENERIC_IDLE_REAP_MS = 25_000L
     private const val MAX_CONSECUTIVE_FAILS = 6
     private const val SLOTS_PER_NODE = 20
     private const val SLOTS_MAX = 150
 
-    private const val GENERIC_MAX_SESSIONS = 12
+    private const val BATCH_MAX_ITEMS = 8
+    private const val BATCH_MAX_BODY_BYTES = 384 * 1024
+    private const val BATCH_WINDOW_TG_MS = 140L
+    private const val BATCH_WINDOW_GENERIC_MS = 30L
+    private const val BATCH_UNSUPPORTED_TTL_MS = 5 * 60_000L
+
+    private const val GENERIC_MAX_SESSIONS = 20
     private val inFlight = AtomicInteger(0)
     private val genericSessions = AtomicInteger(0)
     private val activeTgSessions = AtomicInteger(0)
     private val rnd = SecureRandom()
+    private val batchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     class Reply(val flags: Int, val upAck: Long, val dnStart: Long, val data: ByteArray)
+
+    private sealed class BatchOp {
+        abstract val sid: String
+        abstract val bodySize: Int
+        class Open(override val sid: String, val host: String, val port: Int, val body: ByteArray) : BatchOp() {
+            override val bodySize: Int get() = body.size
+        }
+        class Exchange(override val sid: String, val uo: Long, val dn: Long, val waitMs: Int, val max: Int, val body: ByteArray) : BatchOp() {
+            override val bodySize: Int get() = body.size
+        }
+        class Close(override val sid: String) : BatchOp() {
+            override val bodySize: Int get() = 0
+        }
+    }
+
+    private class BatchItem(
+        val engine: ParallelTunnelEngine,
+        val base: String,
+        val secret: String,
+        val op: BatchOp,
+        val low: Boolean,
+        val deferred: CompletableDeferred<Reply?>
+    )
+
+    private class BatchBucket(
+        val queue: ConcurrentLinkedQueue<BatchItem> = ConcurrentLinkedQueue(),
+        val running: AtomicBoolean = AtomicBoolean(false)
+    )
+
+    private val batchBuckets = ConcurrentHashMap<String, BatchBucket>()
+    private val batchUnsupportedUntil = ConcurrentHashMap<String, Long>()
 
     /** Telegram DC hosts only (no generic port rule: the Worker refuses anything else anyway). */
     fun isTelegramHost(host: String): Boolean {
@@ -95,7 +139,7 @@ object TgxBridge {
 
     private val ipv4Regex = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
 
-    private val badHosts = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val badHosts = ConcurrentHashMap<String, Long>()
     private const val BAD_HOST_TTL_MS = 10 * 60_000L
 
     /** Hosts whose Worker connect() failed recently (e.g. behind Cloudflare): skipped for 10 min instead of wasting a GAS round trip each time. */
@@ -216,6 +260,212 @@ object TgxBridge {
         return b.joinToString("") { "%02x".format(it) }
     }
 
+    private fun writeU32(out: ByteArrayOutputStream, v: Int) {
+        out.write((v ushr 24) and 0xFF)
+        out.write((v ushr 16) and 0xFF)
+        out.write((v ushr 8) and 0xFF)
+        out.write(v and 0xFF)
+    }
+
+    private fun writeU64(out: ByteArrayOutputStream, v: Long) {
+        for (shift in 56 downTo 0 step 8) {
+            out.write(((v ushr shift) and 0xFFL).toInt())
+        }
+    }
+
+    private fun readU32(b: ByteArray, o: Int): Int =
+        ((b[o].toInt() and 0xFF) shl 24) or
+            ((b[o + 1].toInt() and 0xFF) shl 16) or
+            ((b[o + 2].toInt() and 0xFF) shl 8) or
+            (b[o + 3].toInt() and 0xFF)
+
+    private fun encodeBatch(ops: List<BatchOp>): ByteArray {
+        val out = ByteArrayOutputStream(256 + ops.sumOf { it.bodySize })
+        out.write(0x54) // 'T'
+        out.write(0x42) // 'B'
+        out.write(ops.size and 0xFF)
+        for (op in ops) {
+            val sidBytes = op.sid.toByteArray(Charsets.UTF_8)
+            when (op) {
+                is BatchOp.Open -> {
+                    val hostBytes = op.host.toByteArray(Charsets.UTF_8)
+                    out.write(0)
+                    out.write(sidBytes.size and 0xFF)
+                    out.write(sidBytes)
+                    out.write(hostBytes.size and 0xFF)
+                    out.write(hostBytes)
+                    out.write((op.port ushr 8) and 0xFF)
+                    out.write(op.port and 0xFF)
+                    writeU32(out, op.body.size)
+                    if (op.body.isNotEmpty()) out.write(op.body)
+                }
+                is BatchOp.Exchange -> {
+                    out.write(1)
+                    out.write(sidBytes.size and 0xFF)
+                    out.write(sidBytes)
+                    writeU64(out, op.uo)
+                    writeU64(out, op.dn)
+                    writeU32(out, op.waitMs)
+                    writeU32(out, op.max)
+                    writeU32(out, op.body.size)
+                    if (op.body.isNotEmpty()) out.write(op.body)
+                }
+                is BatchOp.Close -> {
+                    out.write(2)
+                    out.write(sidBytes.size and 0xFF)
+                    out.write(sidBytes)
+                }
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeBatch(body: ByteArray, expectedCount: Int): List<Reply?>? {
+        if (body.size < 3 || body[0] != 0x54.toByte() || body[1] != 0x42.toByte()) return null
+        val count = body[2].toInt() and 0xFF
+        if (count != expectedCount) return null
+        val out = ArrayList<Reply?>(count)
+        var p = 3
+        for (i in 0 until count) {
+            if (p + 4 > body.size) return null
+            val len = readU32(body, p)
+            p += 4
+            if (len < 0 || p + len > body.size) return null
+            val frame = body.copyOfRange(p, p + len)
+            p += len
+            out.add(parseReply(frame))
+        }
+        return out
+    }
+
+    private fun singlePathAndBody(op: BatchOp): Pair<String, ByteArray?> = when (op) {
+        is BatchOp.Open -> "o?sid=${op.sid}&h=${URLEncoder.encode(op.host, "UTF-8")}&p=${op.port}" to op.body
+        is BatchOp.Exchange -> "x?sid=${op.sid}&uo=${op.uo}&dn=${op.dn}&w=${op.waitMs}&m=${op.max}" to (if (op.body.isEmpty()) null else op.body)
+        is BatchOp.Close -> "c?sid=${op.sid}" to null
+    }
+
+    private suspend fun callBatched(
+        engine: ParallelTunnelEngine,
+        base: String,
+        secret: String,
+        op: BatchOp,
+        low: Boolean
+    ): Reply? {
+        val unsupportedAt = batchUnsupportedUntil[base]
+        if (unsupportedAt != null) {
+            if (System.currentTimeMillis() < unsupportedAt) {
+                val (path, body) = singlePathAndBody(op)
+                return call(engine, base, secret, path, body, low)
+            }
+            batchUnsupportedUntil.remove(base)
+        }
+        val bucket = batchBuckets.computeIfAbsent("$base|$secret") { BatchBucket() }
+        val deferred = CompletableDeferred<Reply?>()
+        bucket.queue.add(BatchItem(engine, base, secret, op, low, deferred))
+        triggerBatchDrainer(bucket)
+        return deferred.await()
+    }
+
+    private fun triggerBatchDrainer(bucket: BatchBucket) {
+        if (!bucket.running.compareAndSet(false, true)) return
+        batchScope.launch {
+            try {
+                while (true) {
+                    val first = bucket.queue.poll() ?: break
+                    val batch = ArrayList<BatchItem>(BATCH_MAX_ITEMS)
+                    batch.add(first)
+                    var bodyBytes = first.op.bodySize
+                    // Keep Gemini/HTTPS ultra-responsive (30ms) while coalescing concurrent Telegram sessions (140ms)
+                    val windowMs = if (first.low) BATCH_WINDOW_GENERIC_MS else BATCH_WINDOW_TG_MS
+                    val deadline = System.currentTimeMillis() + windowMs
+                    while (batch.size < BATCH_MAX_ITEMS && bodyBytes < BATCH_MAX_BODY_BYTES) {
+                        val next = bucket.queue.peek()
+                        if (next != null) {
+                            if (bodyBytes + next.op.bodySize > BATCH_MAX_BODY_BYTES && batch.isNotEmpty()) break
+                            bucket.queue.poll()
+                            batch.add(next)
+                            bodyBytes += next.op.bodySize
+                        } else {
+                            val rem = deadline - System.currentTimeMillis()
+                            if (rem <= 0L) break
+                            delay(minOf(10L, rem))
+                        }
+                    }
+
+                    if (batch.size == 1) {
+                        val single = batch[0]
+                        batchScope.launch {
+                            val (path, body) = singlePathAndBody(single.op)
+                            val r = runCatching { call(single.engine, single.base, single.secret, path, body, single.low) }.getOrNull()
+                            single.deferred.complete(r)
+                        }
+                    } else {
+                        batchScope.launch { executeBatch(batch) }
+                    }
+                    if (bucket.queue.isEmpty()) break
+                }
+            } finally {
+                bucket.running.set(false)
+                if (bucket.queue.isNotEmpty()) triggerBatchDrainer(bucket)
+            }
+        }
+    }
+
+    private suspend fun executeBatch(batch: List<BatchItem>) {
+        val first = batch[0]
+        val engine = first.engine
+        val base = first.base
+        val secret = first.secret
+        val anyHighPriority = batch.any { !it.low }
+        if (engine.selectOrderedCandidates(EndpointType.GAS_SCRIPT).none { it.endpointType == EndpointType.GAS_SCRIPT }) {
+            batch.forEach { it.deferred.complete(null) }
+            return
+        }
+        while (inFlight.get() >= (if (!anyHighPriority) slotLimit(engine) * 2 / 3 else slotLimit(engine)).coerceAtLeast(1)) delay(50L)
+        inFlight.incrementAndGet()
+        val res = try {
+            val payload = encodeBatch(batch.map { it.op })
+            engine.relayHttpViaGasPool(
+                targetUrl = "$base/__tgx/b",
+                method = "POST",
+                headers = mapOf("X-Tunnel-Auth" to secret, "Content-Type" to "application/octet-stream"),
+                bodyBytes = payload,
+                followRedirects = false
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            inFlight.decrementAndGet()
+        }
+
+        if (res != null && res.ok && res.statusCode == 200) {
+            val replies = decodeBatch(res.bodyBytes, batch.size)
+            if (replies != null) {
+                TunnelStats.add("gas.saved", batch.size - 1)
+                for (i in batch.indices) {
+                    batch[i].deferred.complete(replies[i])
+                }
+                return
+            }
+        }
+
+        // If the deployed Worker predates v15 (returns 400/404 for /__tgx/b), back off and replay individually
+        if (res != null && (res.statusCode == 400 || res.statusCode == 404)) {
+            batchUnsupportedUntil[base] = System.currentTimeMillis() + BATCH_UNSUPPORTED_TTL_MS
+            TunnelLogger.i(LogCategory.GAS, "TGX-BATCH", "ورکر فعلی از batch پشتیبانی نمی‌کند — بازگشت خودکار به حالت تکی", "HTTP ${res.statusCode}")
+            batch.forEach { item ->
+                batchScope.launch {
+                    val (path, body) = singlePathAndBody(item.op)
+                    val r = runCatching { call(item.engine, item.base, item.secret, path, body, item.low) }.getOrNull()
+                    item.deferred.complete(r)
+                }
+            }
+            return
+        }
+
+        batch.forEach { it.deferred.complete(null) }
+    }
+
     private suspend fun call(
         engine: ParallelTunnelEngine,
         base: String,
@@ -282,11 +532,10 @@ object TgxBridge {
         try {
         val low = generic
         val sid = newSid()
-        val hostQ = URLEncoder.encode(targetHost, "UTF-8")
 
         var opened: Reply? = null
         for (attempt in 0 until 2) {
-            val r = call(engine, base, secret, "o?sid=$sid&h=$hostQ&p=$targetPort", initialBytes, low)
+            val r = callBatched(engine, base, secret, BatchOp.Open(sid, targetHost, targetPort, initialBytes), low)
             if (r != null) { opened = r; break }
         }
         if (opened == null || (opened.flags and FLAG_ERR) != 0) {
@@ -335,7 +584,13 @@ object TgxBridge {
 
         suspend fun exchange(uo: Long, body: ByteArray, waitMs: Int): Reply? {
             val dn = synchronized(writeLock) { rx }
-            return call(engine, base, secret, "x?sid=$sid&uo=$uo&dn=$dn&w=$waitMs&m=$DN_MAX", if (body.isEmpty()) null else body, low)
+            // Active / short-wait exchanges (<= 2.5s) batch across sessions into 1 GAS call;
+            // long-polls (>= 5s) stay individual so idle sockets never stall active sessions.
+            return if (waitMs <= 2_500) {
+                callBatched(engine, base, secret, BatchOp.Exchange(sid, uo, dn, waitMs, DN_MAX, body), low)
+            } else {
+                call(engine, base, secret, "x?sid=$sid&uo=$uo&dn=$dn&w=$waitMs&m=$DN_MAX", if (body.isEmpty()) null else body, low)
+            }
         }
 
         // Deliver any initial ServerHello / MTProto handshake bytes piggybacked in the 'o' reply
@@ -411,7 +666,7 @@ object TgxBridge {
                 }
                 // Single unified half-duplex pump per session:
                 // Eliminates concurrent sender+poller duplicate calls (2x savings) and combines upload + download
-                // in the same GAS call with smart coalescing & burst pacing.
+                // in the same GAS call with smart coalescing, multi-session batching & burst pacing.
                 val pumpJob = launch(Dispatchers.IO) {
                     try {
                         while (!finished.isCompleted) {
@@ -463,18 +718,25 @@ object TgxBridge {
                             val done = handle(r, "pump")
                             if (done || finished.isCompleted) break
 
-                            // If more upload is already queued, continue immediately; otherwise pace with wake-interruptible
-                            // wait so client uploads (e.g. TLS Finished / HTTP/2 request / Telegram ACK) never block on sleep.
-                            if (!up.hasPending()) {
-                                val idleNow = System.currentTimeMillis() - lastActivity.get() > 25_000L
-                                val paceMs = when {
-                                    generic && gotBytes > 0 -> POLL_BURST_GENERIC_MS
-                                    gotBytes >= 64 * 1024 -> POLL_BURST_LARGE_MS
-                                    gotBytes > 0 -> POLL_BURST_SMALL_MS
-                                    idleNow -> POLL_IDLE_GAP_MS
-                                    else -> 0L
+                            // Separate pacing for Gemini/HTTPS (wake-interruptible fast streaming) vs Telegram
+                            // (non-interruptible burst delay so instant MTProto ACKs don't trigger 1 GAS call/sec).
+                            if (generic) {
+                                if (!up.hasPending()) {
+                                    val idleNow = System.currentTimeMillis() - lastActivity.get() > 25_000L
+                                    val paceMs = when {
+                                        gotBytes > 0 -> POLL_BURST_GENERIC_MS
+                                        idleNow -> POLL_IDLE_GAP_MS
+                                        else -> 0L
+                                    }
+                                    if (paceMs > 0L) withTimeoutOrNull(paceMs) { wake.receive() }
                                 }
-                                if (paceMs > 0L) withTimeoutOrNull(paceMs) { wake.receive() }
+                            } else {
+                                val idleNow = System.currentTimeMillis() - lastActivity.get() > 25_000L
+                                when {
+                                    gotBytes >= 64 * 1024 -> delay(POLL_BURST_LARGE_MS)
+                                    gotBytes > 0 -> delay(POLL_BURST_SMALL_MS)
+                                    idleNow && !up.hasPending() -> withTimeoutOrNull(POLL_IDLE_GAP_MS) { wake.receive() }
+                                }
                             }
                         }
                     } catch (e: CancellationException) {
@@ -492,12 +754,16 @@ object TgxBridge {
         } catch (_: Exception) {
         } finally {
             runCatching { clientIn.close() }
-            // Skip extra close GAS call when worker already signaled EOF/NOSESS/ERR
+            // Skip extra close GAS call when worker already closed OR socket was a tiny short-lived probe
+            // (Durable Object idle timer auto-cleans it without burning an extra GAS call).
             val reasonNow = endReason.get()
             val workerAlreadyClosed = reasonNow.contains("EOF") || reasonNow.contains("NOSESS") || reasonNow.contains("ERR")
-            if (!engine.tunnelStopping && !workerAlreadyClosed) runCatching {
+            val tinySession = txTotal.get() < 4096L && rx < 4096L
+            if (!engine.tunnelStopping && !workerAlreadyClosed && !tinySession) runCatching {
                 withContext(kotlinx.coroutines.NonCancellable) {
-                    kotlinx.coroutines.withTimeoutOrNull(5_000L) { call(engine, base, secret, "c?sid=$sid", null, low) }
+                    kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                        callBatched(engine, base, secret, BatchOp.Close(sid), low)
+                    }
                 }
             }
             TunnelLogger.d(LogCategory.GAS, "TGX-END", "نشست TGX بسته شد", "sid=$sid host=$targetHost:$targetPort reason=$reasonNow tx=${txTotal.get()} rx=$rx")

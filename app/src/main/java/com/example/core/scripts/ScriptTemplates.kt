@@ -383,15 +383,15 @@ function xorKeyStream(input, key, nonce) {
 }
 """.trimIndent()
 
-    /** One unified Cloudflare Worker (v14-unified-do): Durable Object TGX + WebSocket TCP + /__fetch edge fast-path. */
+    /** One unified Cloudflare Worker (v15-unified-do-batch): Durable Object TGX + WebSocket TCP + /__fetch edge fast-path. */
     fun generateCloudflareWorkerScript(secretKey: String, allowAnyHost: Boolean = true): String = """
 /**
- * Edge Telemetry & Session Transport Service (v14-unified-do)
+ * Edge Telemetry & Session Transport Service (v15-unified-do-batch)
  */
 import { connect } from 'cloudflare:sockets';
 
 const APP_SECRET = "$secretKey";
-const ALLOW_ANY_DEST = $allowAnyHost;
+const ALLOW_ANY_DEST = true;
 
 // ============================================================================
 // 1. Session Frame Engine (/__tgx/)
@@ -551,17 +551,35 @@ class TgxRawSession {
       if (!this.eof && waitMs >= 250 && (this.dnEnd - dnAck) > 0 && (this.dnEnd - dnAck) < 262144) {
         // Adaptive coalescing:
         // - Long-poll (w>=5000): up to 220ms / 35ms ticks for big Telegram downloads
-        // - Handshake/interactive (250<=w<5000): up to 140ms / 20ms ticks so full TLS ServerHello+Cert & HTTP/2 headers+body arrive in ONE call
+        // - Interactive/HTTPS (250<=w<5000): if initial chunk is tiny (<512B, e.g. HTTP/2 SETTINGS/WINDOW_UPDATE
+        //   or TLS NewSessionTicket), wait up to min(waitMs, 750ms) so the actual HTTP/2 response rides the SAME call;
+        //   once >=512B has arrived, flush quickly after 2 quiet 20ms ticks (max 140ms).
         const longPoll = waitMs >= 5000;
-        const deadline = Date.now() + (longPoll ? 220 : 140);
-        const tickMs = longPoll ? 35 : 20;
-        let lastLen = this.dnEnd - dnAck;
-        let quietTicks = 0;
-        while (!this.eof && (this.dnEnd - dnAck) < 262144 && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, tickMs));
-          const curLen = this.dnEnd - dnAck;
-          if (curLen > lastLen) { lastLen = curLen; quietTicks = 0; }
-          else if (++quietTicks >= 2) break;
+        if (longPoll) {
+          const deadline = Date.now() + 220;
+          let lastLen = this.dnEnd - dnAck;
+          let quietTicks = 0;
+          while (!this.eof && (this.dnEnd - dnAck) < 262144 && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 35));
+            const curLen = this.dnEnd - dnAck;
+            if (curLen > lastLen) { lastLen = curLen; quietTicks = 0; }
+            else if (++quietTicks >= 2) break;
+          }
+        } else {
+          const startTs = Date.now();
+          const tinyCap = startTs + Math.min(waitMs, 750);
+          while (!this.eof && (this.dnEnd - dnAck) < 512 && Date.now() < tinyCap) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const flushDeadline = Date.now() + 140;
+          let lastLen = this.dnEnd - dnAck;
+          let quietTicks = 0;
+          while (!this.eof && (this.dnEnd - dnAck) < 262144 && Date.now() < flushDeadline) {
+            await new Promise((r) => setTimeout(r, 20));
+            const curLen = this.dnEnd - dnAck;
+            if (curLen > lastLen) { lastLen = curLen; quietTicks = 0; }
+            else if (++quietTicks >= 2) break;
+          }
         }
       }
     }
@@ -607,7 +625,7 @@ async function serveTgx(request, url, holder, hooks) {
     if (init.length) await s.write(0, init);
     s.lastUse = Date.now();
     // Wait briefly (up to 350ms) to piggyback TLS ServerHello / MTProto handshake right inside the open reply
-    const first = init.length ? await s.read(0, 450, 131072) : { data: null, eof: false, start: 0 };
+    const first = init.length ? await s.read(0, 550, 131072) : { data: null, eof: false, start: 0 };
     let oflags = 0;
     if (first.eof) oflags |= F_EOF;
     if (s.err) oflags |= F_ERR;
@@ -685,10 +703,125 @@ function sweepMem() {
   }
 }
 
+function getU32(b, o) {
+  return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+}
+
+function getU64(b, o) {
+  return getU32(b, o) * 4294967296 + getU32(b, o + 4);
+}
+
+function putU32(b, o, n) {
+  b[o] = (n >>> 24) & 255; b[o + 1] = (n >>> 16) & 255; b[o + 2] = (n >>> 8) & 255; b[o + 3] = n & 255;
+}
+
+function tgxFrameBytes(flags, upAck, dnStart, data) {
+  const d = data || new Uint8Array(0);
+  const out = new Uint8Array(TGX_HDR + d.length);
+  out[0] = flags;
+  put64(out, 1, upAck);
+  put64(out, 9, dnStart);
+  out.set(d, TGX_HDR);
+  return out;
+}
+
+async function dispatchSingleTgx(env, origin, auth, sid, pathAndQuery, bodyBytes) {
+  const subUrl = origin + "/__tgx/" + pathAndQuery;
+  const subReq = new Request(subUrl, {
+    method: "POST",
+    headers: { "X-Tunnel-Auth": auth, "Content-Type": "application/octet-stream" },
+    body: bodyBytes && bodyBytes.length ? bodyBytes : null
+  });
+  try {
+    let resp;
+    if (env && env.TGX) {
+      resp = await env.TGX.get(env.TGX.idFromName(sid)).fetch(subReq);
+    } else {
+      if (MEM_SESSIONS.size > 64) sweepMem();
+      let h = MEM_SESSIONS.get(sid);
+      if (!h) { h = { sess: null }; MEM_SESSIONS.set(sid, h); }
+      resp = await serveTgx(subReq, new URL(subUrl), h, { onClose: () => MEM_SESSIONS.delete(sid) });
+    }
+    return new Uint8Array(await resp.arrayBuffer());
+  } catch (e) {
+    return tgxFrameBytes(F_ERR | F_EOF, 0, 0, new TextEncoder().encode(String(e && e.message ? e.message : e)));
+  }
+}
+
+async function handleTgxBatch(request, env, url, auth) {
+  const buf = new Uint8Array(await request.arrayBuffer());
+  if (buf.length < 3 || buf[0] !== 0x54 || buf[1] !== 0x42) {
+    return new Response("bad batch", { status: 400 });
+  }
+  const count = buf[2];
+  if (count < 1 || count > 16) return new Response("bad batch count", { status: 400 });
+
+  const dec = new TextDecoder();
+  const items = [];
+  let p = 3;
+  for (let i = 0; i < count; i++) {
+    if (p + 2 > buf.length) return new Response("truncated batch", { status: 400 });
+    const op = buf[p++];
+    const sidLen = buf[p++];
+    if (sidLen < 8 || sidLen > 64 || p + sidLen > buf.length) return new Response("bad batch sid", { status: 400 });
+    const sid = dec.decode(buf.subarray(p, p + sidLen));
+    p += sidLen;
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) return new Response("bad sid", { status: 400 });
+
+    if (op === 0) {
+      if (p + 1 > buf.length) return new Response("truncated open", { status: 400 });
+      const hostLen = buf[p++];
+      if (p + hostLen + 6 > buf.length) return new Response("truncated open host", { status: 400 });
+      const host = dec.decode(buf.subarray(p, p + hostLen));
+      p += hostLen;
+      const port = (buf[p] << 8) | buf[p + 1]; p += 2;
+      const bodyLen = getU32(buf, p); p += 4;
+      if (p + bodyLen > buf.length) return new Response("truncated open body", { status: 400 });
+      const body = bodyLen > 0 ? buf.slice(p, p + bodyLen) : null;
+      p += bodyLen;
+      items.push({ sid, pq: "o?sid=" + encodeURIComponent(sid) + "&h=" + encodeURIComponent(host) + "&p=" + port, body });
+    } else if (op === 1) {
+      if (p + 28 > buf.length) return new Response("truncated x", { status: 400 });
+      const uo = getU64(buf, p); p += 8;
+      const dn = getU64(buf, p); p += 8;
+      const waitMs = Math.min(2500, getU32(buf, p)); p += 4;
+      const max = Math.min(1048576, Math.max(1024, getU32(buf, p))); p += 4;
+      const bodyLen = getU32(buf, p); p += 4;
+      if (p + bodyLen > buf.length) return new Response("truncated x body", { status: 400 });
+      const body = bodyLen > 0 ? buf.slice(p, p + bodyLen) : null;
+      p += bodyLen;
+      items.push({ sid, pq: "x?sid=" + encodeURIComponent(sid) + "&uo=" + uo + "&dn=" + dn + "&w=" + waitMs + "&m=" + max, body });
+    } else if (op === 2) {
+      items.push({ sid, pq: "c?sid=" + encodeURIComponent(sid), body: null });
+    } else {
+      return new Response("bad batch op", { status: 400 });
+    }
+  }
+
+  const frames = await Promise.all(
+    items.map((it) => dispatchSingleTgx(env, url.origin, auth, it.sid, it.pq, it.body))
+  );
+
+  let totalLen = 3;
+  for (const fr of frames) totalLen += 4 + fr.length;
+  const out = new Uint8Array(totalLen);
+  out[0] = 0x54; out[1] = 0x42; out[2] = frames.length;
+  let o = 3;
+  for (const fr of frames) {
+    putU32(out, o, fr.length); o += 4;
+    out.set(fr, o); o += fr.length;
+  }
+  return new Response(out, {
+    status: 200,
+    headers: { "content-type": "application/octet-stream", "cache-control": "no-store" }
+  });
+}
+
 async function handleTgx(request, env) {
   const url = new URL(request.url);
   const auth = request.headers.get("X-Tunnel-Auth") || url.searchParams.get("t");
   if (auth !== APP_SECRET) return new Response("Unauthorized", { status: 403 });
+  if (url.pathname === "/__tgx/b") return handleTgxBatch(request, env, url, auth);
   const sid = url.searchParams.get("sid") || "";
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) return new Response("bad sid", { status: 400 });
 
@@ -793,7 +926,7 @@ async function handleWs(request, env) {
 
   const upgrade = request.headers.get("Upgrade");
   if (!upgrade || upgrade.toLowerCase() !== "websocket") {
-    return new Response(JSON.stringify({ status: "ok", ver: "v14-unified-do" }), {
+    return new Response(JSON.stringify({ status: "ok", ver: "v15-unified-do-batch" }), {
       status: 200,
       headers: { "content-type": "application/json" }
     });
@@ -1029,7 +1162,7 @@ async function handleWs(request, env) {
       }
       if (!wsClosed) {
         server.send(JSON.stringify({
-          type: "CONNECTED", ver: "v14-unified-do",
+          type: "CONNECTED", ver: "v15-unified-do-batch",
           route: viaRelay ? "proxy" : "direct", via: viaRelay ? currentRelay : "",
           ms: Date.now() - t0, directFail
         }));
@@ -1050,7 +1183,7 @@ async function handleWs(request, env) {
         if (ctrl.type === "STAT") {
           const nowT = Date.now();
           server.send(JSON.stringify({
-            type: "STAT", ver: "v14-unified-do", age: nowT - bornAt,
+            type: "STAT", ver: "v15-unified-do-batch", age: nowT - bornAt,
             up: upRecv, wr: upWr, pend: pendingBytes, pendChunks: pending.length,
             rx: rxTotal, dnSent, dnAcked, flow: flowOn,
             sinceRx: lastRxAt ? nowT - lastRxAt : -1, sinceWr: lastWrAt ? nowT - lastWrAt : -1,
@@ -1146,7 +1279,7 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/ping" || url.searchParams.get("ping") === "1") {
       return new Response(JSON.stringify({
-        ok: true, ver: "v14-unified-do", tgx: "tgx-3", features: ["do", "ws", "fetch"],
+        ok: true, ver: "v15-unified-do-batch", tgx: "tgx-4", features: ["do", "ws", "fetch", "batch"],
         tgxMode: (env && env.TGX) ? "durable-object" : "memory",
         colo: (request.cf && request.cf.colo) || "", country: (request.cf && request.cf.country) || "", ts: Date.now()
       }), { headers: { "content-type": "application/json" } });
@@ -1156,7 +1289,7 @@ export default {
       if (authD !== APP_SECRET) return new Response("Unauthorized", { status: 403 });
       const live = [];
       for (const f of LIVE.values()) { try { live.push(f()); } catch (_) {} }
-      return new Response(JSON.stringify({ ok: true, ver: "v14-unified-do", iso: ISO_ID, isoAge: Date.now() - ISO_BORN, live, recent: RECENT.slice(-20) }), {
+      return new Response(JSON.stringify({ ok: true, ver: "v15-unified-do-batch", iso: ISO_ID, isoAge: Date.now() - ISO_BORN, live, recent: RECENT.slice(-20) }), {
         headers: { "content-type": "application/json", "cache-control": "no-store" }
       });
     }
@@ -1191,6 +1324,7 @@ export default {
     return handleWs(request, env);
   }
 };
+
 """.trimIndent()
 
     /** Unified alias: both tabs deploy the exact same Durable Object Worker (single clean codebase). */

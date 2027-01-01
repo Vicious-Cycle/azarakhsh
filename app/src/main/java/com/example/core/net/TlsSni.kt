@@ -43,9 +43,11 @@ object GeoRoute {
     // (play.google.com, clients1.google.com, fcmregistrations, content-autofill, www.google.com)
     // so those don't spawn dozens of TGX sessions and stay on batched GAS MITM instead.
     private val aiGoogleSuffixes = listOf(
-        "gemini.google.com", "bard.google.com", "aistudio.google.com", "makersuite.google.com",
+        "gemini.google.com", "gemini.google", "bard.google.com", "aistudio.google.com", "makersuite.google.com",
         "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com",
-        "waa-pa.clients6.google.com", "notebooklm.google", "labs.google", "deepmind.google",
+        "robinfrontend-pa.googleapis.com", "assistant-s3-pa.googleapis.com", "bard-pa.googleapis.com",
+        "geller-pa.googleapis.com", "waa-pa.clients6.google.com",
+        "notebooklm.google", "labs.google", "deepmind.google",
         "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
         "claude.ai", "anthropic.com"
     )
