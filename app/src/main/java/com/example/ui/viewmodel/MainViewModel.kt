@@ -358,6 +358,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val cfg = settings.value
                 val activeNodes = servers.value.filter { it.isParallelActive }
+                // Avoid hammering Google Apps Script deployments every 15s (each ping takes ~3s and steals
+                // concurrency from Telegram/Gemini on single-node pools).
+                val onlyGasActive = activeNodes.isNotEmpty() && activeNodes.all { it.endpointType == EndpointType.GAS_SCRIPT }
+                if (onlyGasActive) {
+                    delay(120_000L)
+                    continue
+                }
                 if (activeNodes.isNotEmpty() && cfg.adaptiveKeepAlive) {
                     val candidate = engine.selectOrderedCandidates().firstOrNull()
                     if (candidate != null) {

@@ -56,6 +56,7 @@ type tgBridgeState struct {
 	host404Cooldown  map[string]time.Time
 
 	inFlight        atomic.Int32
+	mediaInFlight   atomic.Int32
 	activeLongPolls atomic.Int32
 }
 
@@ -70,37 +71,61 @@ func newTgBridgeState() *tgBridgeState {
 	}
 }
 
-// acquireSlot aligns Telegram concurrency with nodeMaxInflight (6 per Apps Script deployment)
-// to prevent "invoked too many times" / HTTP 429 storms while reserving slots for small fast packets.
-func (st *tgBridgeState) acquireSlot(ctx context.Context, nodeCount int, isFastPacket bool) bool {
+// acquireSlot enforces Send-First prioritization and strict media throttling:
+// on a single Apps Script deployment (nodeCount==1), media is capped to 1 concurrent request and total
+// concurrency stays at 4 so outbound text messages always get a slot instead of starving behind media/long-polls.
+func (st *tgBridgeState) acquireSlot(ctx context.Context, nodeCount int, isFastPacket, isMedia bool) bool {
 	if nodeCount < 1 {
 		nodeCount = 1
 	}
-	baseLimit := nodeMaxInflight * nodeCount
-	if baseLimit > 36 {
-		baseLimit = 36
-	}
-	reserve := 2
-	if nodeCount >= 2 {
+	var baseLimit int
+	var mediaLimit int32
+	var reserve int32
+	if nodeCount == 1 {
+		baseLimit = 4
+		mediaLimit = 1
+		reserve = 2
+	} else {
+		baseLimit = nodeMaxInflight * nodeCount
+		if baseLimit > 36 {
+			baseLimit = 36
+		}
+		mediaLimit = int32(nodeCount)
+		if mediaLimit > 6 {
+			mediaLimit = 6
+		}
 		reserve = 3
 	}
 
 	for {
+		if isMedia && st.mediaInFlight.Load() >= mediaLimit {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(20 * time.Millisecond):
+				continue
+			}
+		}
 		limit := int32(baseLimit)
 		if isFastPacket {
 			lp := st.activeLongPolls.Load()
-			if lp > 2 {
+			if nodeCount == 1 && lp > 1 {
+				lp = 1
+			} else if lp > 2 {
 				lp = 2
 			}
 			limit += lp
 		} else {
-			limit -= int32(reserve)
-			if limit < 2 {
-				limit = 2
+			limit -= reserve
+			if limit < 1 {
+				limit = 1
 			}
 		}
 		cur := st.inFlight.Load()
 		if cur < limit && st.inFlight.CompareAndSwap(cur, cur+1) {
+			if isMedia {
+				st.mediaInFlight.Add(1)
+			}
 			return true
 		}
 		select {
@@ -111,7 +136,15 @@ func (st *tgBridgeState) acquireSlot(ctx context.Context, nodeCount int, isFastP
 	}
 }
 
-func (st *tgBridgeState) releaseSlot() {
+func (st *tgBridgeState) releaseSlot(isMedia bool) {
+	if isMedia {
+		for {
+			cur := st.mediaInFlight.Load()
+			if cur <= 0 || st.mediaInFlight.CompareAndSwap(cur, cur-1) {
+				break
+			}
+		}
+	}
 	for {
 		cur := st.inFlight.Load()
 		if cur <= 0 {
@@ -396,7 +429,9 @@ func (s *SocksServer) handleTelegramObfuscated(conn net.Conn, targetHost string,
 	var wg sync.WaitGroup
 
 	sessionPermits := 4
-	if len(s.pool.nodes) >= 2 && !info.isMedia {
+	if len(s.pool.nodes) <= 1 && info.isMedia {
+		sessionPermits = 2
+	} else if len(s.pool.nodes) >= 2 && !info.isMedia {
 		sessionPermits = 6
 	}
 	sem := make(chan struct{}, sessionPermits)
@@ -441,7 +476,7 @@ func (s *SocksServer) handleTelegramObfuscated(conn net.Conn, targetHost string,
 		case <-ctx.Done():
 			return
 		}
-		if !s.tg.acquireSlot(ctx, len(s.pool.nodes), isFast) {
+		if !s.tg.acquireSlot(ctx, len(s.pool.nodes), isFast, info.isMedia) {
 			<-sem
 			return
 		}
@@ -450,7 +485,7 @@ func (s *SocksServer) handleTelegramObfuscated(conn net.Conn, targetHost string,
 		go func(pkt []byte, seq int32) {
 			defer wg.Done()
 			defer func() {
-				s.tg.releaseSlot()
+				s.tg.releaseSlot(info.isMedia)
 				<-sem
 			}()
 
@@ -479,8 +514,12 @@ func (s *SocksServer) handleTelegramObfuscated(conn net.Conn, targetHost string,
 
 			replies, was404 := s.relayTgDualMethod(ctx, info.dcID, ep, pkt, seq)
 			if replies == nil && !was404 && ctx.Err() == nil {
+				backoff := 150 * time.Millisecond
+				if len(s.pool.nodes) <= 1 {
+					backoff = 250 * time.Millisecond
+				}
 				select {
-				case <-time.After(150 * time.Millisecond):
+				case <-time.After(backoff):
 				case <-ctx.Done():
 					return
 				}
@@ -502,7 +541,11 @@ func (s *SocksServer) handleTelegramObfuscated(conn net.Conn, targetHost string,
 					_ = conn.Close()
 					return
 				}
-				if transientFails.Add(1) >= 3 {
+				failLimit := int32(3)
+				if len(s.pool.nodes) <= 1 {
+					failLimit = 6
+				}
+				if transientFails.Add(1) >= failLimit {
 					cancel()
 					_ = conn.Close()
 				}

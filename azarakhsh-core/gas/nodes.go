@@ -70,17 +70,32 @@ func (s *nodeState) observe(ms int64) {
 
 // fail records a failed call. Quota/429 benches the node for a long time, transport errors back off progressively.
 func (s *nodeState) fail(quota bool) {
+	s.failWithNodeCount(quota, 2)
+}
+
+// failWithNodeCount softens transient cooldowns when there is only 1 GAS node in the pool so a brief
+// hiccup does not freeze Telegram message sending for 15-90s.
+func (s *nodeState) failWithNodeCount(quota bool, nodeCount int) {
 	n := s.fails.Add(1)
 	var d time.Duration
-	switch {
-	case quota:
-		d = quotaCooldown
-	case n >= 3:
-		k := n - 2
-		if k > 6 {
-			k = 6
+	if nodeCount <= 1 {
+		switch {
+		case quota:
+			d = 2 * time.Minute
+		case n >= 4:
+			d = 3 * time.Second
 		}
-		d = failCooldownBase * time.Duration(k)
+	} else {
+		switch {
+		case quota:
+			d = quotaCooldown
+		case n >= 3:
+			k := n - 2
+			if k > 6 {
+				k = 6
+			}
+			d = failCooldownBase * time.Duration(k)
+		}
 	}
 	if d > 0 {
 		s.cooldownTil.Store(time.Now().Add(d).UnixNano())

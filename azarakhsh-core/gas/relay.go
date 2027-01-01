@@ -408,7 +408,7 @@ func (p *RelayPool) callNodeOnce(ctx context.Context, idx int, plainBytes, compB
 	fail := func(err error, quota bool) (*gasResponseEnvelope, int, error) {
 		if ctx.Err() == nil { // a cancelled hedge loser says nothing about the node
 			if !(useMac && isMacUnsupportedError(err.Error())) {
-				st.fail(quota)
+				st.failWithNodeCount(quota, len(p.nodes))
 			}
 		}
 		return nil, 0, err

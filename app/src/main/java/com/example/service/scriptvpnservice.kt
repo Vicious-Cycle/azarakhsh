@@ -293,6 +293,7 @@ class ScriptVpnService : VpnService() {
                     servers.any { it.isParallelActive && (it.endpointType == com.example.data.model.EndpointType.CF_WORKER_WS || it.endpointType == com.example.data.model.EndpointType.HYBRID_BRIDGE) } ||
                     settings.tgHybridEnabled
                 val gasOnlyTelegramMode = !hasFullTunnelProtocol &&
+                    !(settings.perAppProxyEnabled && settings.perAppPackages.isNotEmpty()) &&
                     servers.any { it.isParallelActive && it.endpointType == com.example.data.model.EndpointType.GAS_SCRIPT }
                 val established = establishTun(tunDnsServers, tunMtu, telegramOnly = gasOnlyTelegramMode, settings = settings)
                 if (established == null) {
