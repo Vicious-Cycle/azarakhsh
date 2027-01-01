@@ -448,6 +448,20 @@ fun ScriptTunnelApp(
                                     onToggleTgHybridAllTraffic = vm::toggleTgHybridAllTraffic,
                                     onToggleCleanIp = vm::toggleCleanIpBinding,
                                     onToggleVpnMode = vm::toggleVpnMode,
+                                    isCaInstalled = vm.isMitmCaInstalled.collectAsStateWithLifecycle().value,
+                                    onInstallCa = {
+                                        val launched = runCatching {
+                                            startActivity(vm.createCaInstallIntent())
+                                            true
+                                        }.getOrDefault(false) || vm.createCaInstallCandidates().any { cand ->
+                                            runCatching { startActivity(cand); true }.getOrDefault(false)
+                                        }
+                                        if (launched) {
+                                            vm.showMessage("صفحه نصب گواهی CA باز شد؛ پس از نصب به اپ برگردید.")
+                                        } else {
+                                            vm.showMessage("از تنظیمات گوشی ← امنیت ← نصب گواهی CA اقدام کنید.", isError = true)
+                                        }
+                                    },
                                     onNavigateToServers = { currentTab = AppTab.SERVERS },
                                     onNavigateToSettings = { currentTab = AppTab.GUIDE },
                                     onShowMessage = { vm.showMessage(it) },

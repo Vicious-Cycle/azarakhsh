@@ -82,9 +82,9 @@ func (st *tgBridgeState) acquireSlot(ctx context.Context, nodeCount int, isFastP
 	var mediaLimit int32
 	var reserve int32
 	if nodeCount == 1 {
-		baseLimit = 4
+		baseLimit = 6
 		mediaLimit = 1
-		reserve = 2
+		reserve = 1
 	} else {
 		baseLimit = nodeMaxInflight * nodeCount
 		if baseLimit > 36 {
@@ -602,6 +602,9 @@ func (s *SocksServer) relayTgDualMethod(ctx context.Context, dcID int, ep tgDcEn
 				return [][]byte{body}, false
 			}
 			is404 := err == nil && st == 404
+			if err != nil || st < 200 || st >= 300 {
+				log.Printf("azarakhsh-gas tg-bridge apiw1 fail: DC%d host=%s st=%d err=%v", dcID, ep.webHost, st, err)
+			}
 			if !is404 {
 				all404 = false
 				if hasPref && pref == tgMethodApiw1 {
@@ -633,6 +636,9 @@ func (s *SocksServer) relayTgDualMethod(ctx context.Context, dcID int, ep tgDcEn
 				}
 				all404 = false
 				continue
+			}
+			if err != nil || st < 200 || st >= 300 {
+				log.Printf("azarakhsh-gas tg-bridge api fail: DC%d ip=%s st=%d err=%v", dcID, ep.ip, st, err)
 			}
 			if err == nil && st == 404 {
 				s.tg.mu.Lock()

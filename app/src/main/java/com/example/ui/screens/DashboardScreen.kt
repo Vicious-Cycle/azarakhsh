@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -91,6 +93,8 @@ fun DashboardScreen(
     onToggleTgHybridAllTraffic: (Boolean) -> Unit = {},
     onToggleCleanIp: (Boolean) -> Unit = {},
     onToggleVpnMode: (Boolean) -> Unit = {},
+    isCaInstalled: Boolean = false,
+    onInstallCa: () -> Unit = {},
     onNavigateToServers: () -> Unit,
     onNavigateToSettings: () -> Unit = {},
     onShowMessage: (String) -> Unit,
@@ -352,6 +356,83 @@ fun DashboardScreen(
         }
 
         // 4. Live Speed Sparkline + Real Payload vs Obfuscation Overhead Breakdown
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .iosPressScale(
+                            pressedScale = 0.96f,
+                            haptic = true,
+                            onClick = {
+                                val tgUri = Uri.parse("tg://socks?server=127.0.0.1&port=10808")
+                                val opened = runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, tgUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    true
+                                }.getOrDefault(false)
+                                if (opened) {
+                                    onShowMessage("در حال باز کردن پروکسی محلی تلگرام (127.0.0.1:10808)")
+                                } else {
+                                    clipboard.setText(AnnotatedString("127.0.0.1:10808"))
+                                    onShowMessage("پروکسی SOCKS5 کپی شد: 127.0.0.1:10808")
+                                }
+                            }
+                        ),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = cardElevation,
+                    border = BorderStroke(0.6.dp, CyanSecondary.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = "پروکسی تلگرام",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .iosPressScale(
+                            pressedScale = 0.96f,
+                            haptic = true,
+                            onClick = onInstallCa
+                        ),
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (isCaInstalled) AzarakhshSuccess.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
+                    shadowElevation = cardElevation,
+                    border = BorderStroke(
+                        0.6.dp,
+                        if (isCaInstalled) AzarakhshSuccess.copy(alpha = 0.5f) else AmberWarning.copy(alpha = 0.55f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = if (isCaInstalled) "گواهی CA نصب است" else "نصب گواهی CA",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isCaInstalled) AzarakhshSuccess else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
         item {
             val liveDownKbps = if (wgUsage.running && wgUsage.downBps > 0L) wgUsage.downBps / 1024f else telemetry.downloadKbps
             val liveUpKbps = if (wgUsage.running && wgUsage.upBps > 0L) wgUsage.upBps / 1024f else telemetry.uploadKbps
