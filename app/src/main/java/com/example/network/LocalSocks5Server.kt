@@ -5,6 +5,8 @@ import com.example.core.logging.TunnelLogger
 import com.example.core.logging.TunnelStats
 import com.example.core.mitm.MitmCa
 import com.example.core.net.DirectRoute
+import com.example.core.net.GeoRoute
+import com.example.core.net.TlsSni
 import com.example.data.local.ServerEndpointEntity
 import com.example.data.model.BypassSettings
 import com.example.data.model.EndpointType
@@ -101,15 +103,14 @@ class LocalSocks5Server(
 
     private fun isBrowserMitmEligible(host: String): Boolean {
         val clean = host.trim()
+        if (isDnsServerIp(clean) || MtProtoHttpBridge.isTelegramTarget(clean, 443)) return false
         if (!isIpLiteral(clean)) return true
-        return MitmCa.isInAppBrowserActive &&
-            !isDnsServerIp(clean) &&
-            !MtProtoHttpBridge.isTelegramTarget(clean, 443)
+        // Android VPN TUN (hev-socks5-tunnel) delivers external browser/app HTTPS connections as IP literals;
+        // Go GAS SOCKS peeks the TLS ClientHello SNI, so IP literals are eligible whenever the user CA is installed.
+        return MitmCa.isInAppBrowserActive || isUserCaInstalledNow()
     }
 
-    private fun isMitmCaInstalledNow(targetHost: String? = null): Boolean {
-        if (targetHost != null && !isBrowserMitmEligible(targetHost)) return false
-        if (MitmCa.isInAppBrowserActive && targetHost != null) return true
+    private fun isUserCaInstalledNow(): Boolean {
         val ca = mitmCa ?: return false
         if (caInstalledCache) return true
         val now = System.currentTimeMillis()
@@ -117,6 +118,12 @@ class LocalSocks5Server(
         caCheckedAt = now
         caInstalledCache = runCatching { ca.isCaInstalled() }.getOrDefault(false)
         return caInstalledCache
+    }
+
+    private fun isMitmCaInstalledNow(targetHost: String? = null): Boolean {
+        if (targetHost != null && !isBrowserMitmEligible(targetHost)) return false
+        if (MitmCa.isInAppBrowserActive && targetHost != null) return true
+        return isUserCaInstalledNow()
     }
 
     private fun recordCfSuccess() {
@@ -380,18 +387,21 @@ class LocalSocks5Server(
                         fallbackAfterWsFailure(targetHost, targetPort, settings, gasNodes, dnsttNodes, input, output, client, isHttpConnect)
                     }
                 }
-                (targetPort == 80 || targetPort == 443) && gasNodes.isNotEmpty() && GoTunProcessManager.isGasSocksActive() -> {
-                    if (targetPort == 443 && !isMitmCaInstalledNow(targetHost)) {
-                        // Do not require MITM CA: drop direct DoH/DNS probes cleanly so they don't leak or stall in blackout
-                        if (targetHost in setOf("8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1")) {
-                            sendProxyReply(output, 0x05, isHttpConnect)
-                        } else {
-                            sendProxyReply(output, 0x00, isHttpConnect)
-                            relayViaProtectedDirectSocket(targetHost, targetPort, settings, input, output, client)
-                        }
-                    } else {
-                        relayViaUpstreamSocks5("127.0.0.1", GoTunProcessManager.GAS_SOCKS_PORT, targetHost, targetPort, input, output, client, isHttpConnect)
-                    }
+                targetPort == 443 && (tgxConfigured || (gasNodes.isNotEmpty() && GoTunProcessManager.isGasSocksActive())) -> {
+                    handleHttpsPort443(
+                        targetHost = targetHost,
+                        targetPort = targetPort,
+                        settings = settings,
+                        gasNodes = gasNodes,
+                        tgxConfigured = tgxConfigured,
+                        input = input,
+                        output = output,
+                        client = client,
+                        isHttpConnect = isHttpConnect
+                    )
+                }
+                targetPort == 80 && gasNodes.isNotEmpty() && GoTunProcessManager.isGasSocksActive() -> {
+                    relayViaUpstreamSocks5("127.0.0.1", GoTunProcessManager.GAS_SOCKS_PORT, targetHost, targetPort, input, output, client, isHttpConnect)
                 }
                 dnsttNodes.isNotEmpty() && DnsttProcessManager.isRunning() -> {
                     relayViaUpstreamSocks5("127.0.0.1", DnsttProcessManager.SOCKS_PORT, targetHost, targetPort, input, output, client, isHttpConnect)
@@ -647,29 +657,132 @@ class LocalSocks5Server(
         return true
     }
 
+    private fun peekTlsClientHello(clientIn: InputStream, clientSocket: Socket): ByteArray? {
+        val buf = ByteArray(8192)
+        var total = 0
+        val prevTimeout = runCatching { clientSocket.soTimeout }.getOrDefault(0)
+        try {
+            runCatching { clientSocket.soTimeout = 4_000 }
+            val first = try { clientIn.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
+            if (first <= 0) return null
+            total = first
+            // If it's a TLS Handshake record split across TCP segments (e.g. Chrome PQ ML-KEM ClientHello ~1.7KB),
+            // read the rest of the record so TlsSni.parse always sees the SNI extension.
+            if (total >= 5 && buf[0] == 0x16.toByte()) {
+                val recLen = ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
+                val targetLen = (5 + recLen).coerceAtMost(buf.size)
+                runCatching { clientSocket.soTimeout = 1_500 }
+                while (total < targetLen) {
+                    val more = try { clientIn.read(buf, total, targetLen - total) } catch (_: Exception) { -1 }
+                    if (more <= 0) break
+                    total += more
+                }
+            }
+            return buf.copyOf(total)
+        } finally {
+            runCatching { clientSocket.soTimeout = prevTimeout }
+        }
+    }
+
+    private suspend fun handleHttpsPort443(
+        targetHost: String,
+        targetPort: Int,
+        settings: BypassSettings,
+        gasNodes: List<ServerEndpointEntity>,
+        tgxConfigured: Boolean,
+        input: InputStream,
+        output: OutputStream,
+        client: Socket,
+        isHttpConnect: Boolean
+    ) {
+        if (isDnsServerIp(targetHost)) {
+            sendProxyReply(output, 0x05, isHttpConnect)
+            return
+        }
+        sendProxyReply(output, 0x00, isHttpConnect)
+
+        val firstChunk = peekTlsClientHello(input, client) ?: return
+        val sni = TlsSni.parse(firstChunk) ?: targetHost.takeIf { !isIpLiteral(it) }
+        val effectiveHost = sni?.takeIf { it.isNotBlank() } ?: targetHost
+
+        // 1) Domestic Iranian sites bypass the tunnel directly (faster + zero quota burn).
+        if (DirectRoute.shouldGoDirect(sni, targetHost)) {
+            relayViaProtectedDirectSocket(targetHost, targetPort, settings.copy(tlsFragmentation = false), input, output, client, initialChunk = firstChunk)
+            return
+        }
+
+        // 2) Gemini / Google AI / OpenAI / Claude over TGX raw-TCP (when Worker is configured):
+        //    Works in BOTH native Android apps (which ignore User CAs / pin certs) AND Chrome with live SSE streaming
+        //    and a US Cloudflare egress IP (no geo-block, no MITM CA errors).
+        if (tgxConfigured && !sni.isNullOrEmpty() && GeoRoute.isAiOrGoogleHost(sni) &&
+            !TgxBridge.isCloudflareIp(targetHost) && !TgxBridge.isBadHost(sni)
+        ) {
+            TunnelStats.inc("geo.forced")
+            relayViaTgx(sni, targetPort, settings, input, output, client, initialChunk = firstChunk)
+            return
+        }
+
+        // 3) General HTTPS via Go GAS MITM when user CA is installed (or in-app browser is active).
+        val caReady = MitmCa.isInAppBrowserActive || isUserCaInstalledNow()
+        if (caReady && gasNodes.isNotEmpty() && GoTunProcessManager.isGasSocksActive() &&
+            !MtProtoHttpBridge.isTelegramTarget(targetHost, targetPort)
+        ) {
+            relayViaUpstreamSocks5(
+                proxyHost = "127.0.0.1",
+                proxyPort = GoTunProcessManager.GAS_SOCKS_PORT,
+                targetHost = effectiveHost,
+                targetPort = targetPort,
+                clientIn = input,
+                clientOut = output,
+                clientSocket = client,
+                isHttpConnect = isHttpConnect,
+                initialChunk = firstChunk,
+                replyAlreadySent = true
+            )
+            return
+        }
+
+        // 4) Optional TGX all-traffic fallback when enabled and destination is not Cloudflare.
+        if (tgxConfigured && settings.tgHybridAllTraffic &&
+            !TgxBridge.isCloudflareIp(targetHost) && !TgxBridge.isBadHost(effectiveHost)
+        ) {
+            relayViaTgx(effectiveHost, targetPort, settings, input, output, client, initialChunk = firstChunk)
+            return
+        }
+
+        // 5) Direct protected socket fallback (with TLS fragmentation if enabled).
+        relayViaProtectedDirectSocket(targetHost, targetPort, settings, input, output, client, initialChunk = firstChunk)
+    }
+
     private suspend fun relayViaTgx(
         targetHost: String,
         targetPort: Int,
         settings: BypassSettings,
         clientIn: InputStream,
         clientOut: OutputStream,
-        clientSocket: Socket
+        clientSocket: Socket,
+        initialChunk: ByteArray? = null
     ) {
         val tgxWorker = TgxBridge.resolveWorker(settings, engine)
         if (tgxWorker == null) {
-            relayViaProtectedDirectSocket(targetHost, targetPort, settings, clientIn, clientOut, clientSocket)
+            relayViaProtectedDirectSocket(targetHost, targetPort, settings, clientIn, clientOut, clientSocket, initialChunk)
             return
         }
-        val buf = ByteArray(32_768)
-        val n = clientIn.read(buf)
-        if (n <= 0) return
+        val firstBytes = if (initialChunk != null && initialChunk.isNotEmpty()) {
+            initialChunk
+        } else {
+            val buf = ByteArray(32_768)
+            val n = clientIn.read(buf)
+            if (n <= 0) return
+            buf.copyOf(n)
+        }
 
         clientSocket.soTimeout = 0
         val served = TgxBridge.bridgeStream(
             engine = engine,
             targetHost = targetHost,
             targetPort = targetPort,
-            initialBytes = buf.copyOf(n),
+            initialBytes = firstBytes,
             clientIn = clientIn,
             clientOut = clientOut,
             workerUrl = tgxWorker.first,
@@ -689,7 +802,9 @@ class LocalSocks5Server(
         clientIn: InputStream,
         clientOut: OutputStream,
         clientSocket: Socket,
-        isHttpConnect: Boolean = false
+        isHttpConnect: Boolean = false,
+        initialChunk: ByteArray? = null,
+        replyAlreadySent: Boolean = false
     ) {
         val upstream = Socket()
         try {
@@ -707,7 +822,7 @@ class LocalSocks5Server(
             val greet = ByteArray(2)
             readFully(upIn, greet)
             if (greet[0] != 0x05.toByte() || greet[1] != 0x00.toByte()) {
-                sendProxyReply(clientOut, 0x01, isHttpConnect)
+                if (!replyAlreadySent) sendProxyReply(clientOut, 0x01, isHttpConnect)
                 return
             }
 
@@ -728,7 +843,7 @@ class LocalSocks5Server(
             val respHead = ByteArray(4)
             readFully(upIn, respHead)
             if (respHead[1] != 0x00.toByte()) {
-                sendProxyReply(clientOut, respHead[1].toInt() and 0xFF, isHttpConnect)
+                if (!replyAlreadySent) sendProxyReply(clientOut, respHead[1].toInt() and 0xFF, isHttpConnect)
                 return
             }
             when (respHead[3].toInt() and 0xFF) {
@@ -740,12 +855,18 @@ class LocalSocks5Server(
                 0x04 -> readFully(upIn, ByteArray(18))
             }
 
-            sendProxyReply(clientOut, 0x00, isHttpConnect)
+            if (!replyAlreadySent) {
+                sendProxyReply(clientOut, 0x00, isHttpConnect)
+            }
             clientSocket.soTimeout = 0
             upstream.soTimeout = 0
+            if (initialChunk != null && initialChunk.isNotEmpty()) {
+                upOut.write(initialChunk)
+                upOut.flush()
+            }
             pipeBidirectional(clientIn, clientOut, upIn, upOut, clientSocket, upstream)
         } catch (_: Exception) {
-            runCatching { sendProxyReply(clientOut, 0x05, isHttpConnect) }
+            if (!replyAlreadySent) runCatching { sendProxyReply(clientOut, 0x05, isHttpConnect) }
         } finally {
             runCatching { upstream.close() }
         }

@@ -39,9 +39,32 @@ object GeoRoute {
     )
     /** OFF: ProxyIP hosts are Cloudflare machines, they cannot relay to Google (TLS alert, RX=7B). */
     const val ENABLED = false
+    private val aiGoogleSuffixes = listOf(
+        "gemini.google.com", "bard.google.com", "aistudio.google.com", "makersuite.google.com",
+        "generativelanguage.googleapis.com", "clients6.google.com", "accounts.google.com",
+        "apis.google.com", "ogs.google.com", "googleapis.com", "gstatic.com",
+        "googleusercontent.com", "ggpht.com", "gvt1.com", "gvt2.com", "google.com",
+        "notebooklm.google", "labs.google", "deepmind.google",
+        "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+        "claude.ai", "anthropic.com"
+    )
+
     fun needsForeignExit(host: String?): Boolean {
         if (!ENABLED || host.isNullOrEmpty()) return false
         return suffixes.any { host == it || host.endsWith(".$it") }
+    }
+
+    /**
+     * Gemini, Google AI, Google Auth/APIs, OpenAI, and Claude domains.
+     * Routed over TGX raw-TCP (when a Worker is active) so native Android apps (which ignore User CAs)
+     * and Chrome streaming (SSE/HTTP2) work end-to-end with a US egress IP and zero MITM pinning errors.
+     */
+    fun isAiOrGoogleHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase() ?: return false
+        if (h.isEmpty()) return false
+        // Never loop Apps Script relay endpoints back into TGX
+        if (h == "script.google.com" || h == "script.googleusercontent.com") return false
+        return aiGoogleSuffixes.any { h == it || h.endsWith(".$it") }
     }
 }
 
